@@ -601,9 +601,13 @@ def is_file_stable(path: Path, wait_seconds: int, max_attempts: int = 5) -> bool
     targets = [path]
     if is_annotated_pdf_source(path):
         pdf_path, mark_path = resolve_annotated_pdf_pair(path)
-        targets = [pdf_path]
-        if mark_path is not None:
+        targets = []
+        if pdf_path.exists():
+            targets.append(pdf_path)
+        if mark_path is not None and mark_path.exists():
             targets.append(mark_path)
+        if not targets:
+            return False
 
     previous = [_file_stability_snapshot(t) for t in targets]
     if any(snap is None for snap in previous):
@@ -625,16 +629,20 @@ def is_file_stable(path: Path, wait_seconds: int, max_attempts: int = 5) -> bool
 def note_state_signature(note_file: Path) -> str:
     if is_annotated_pdf_source(note_file):
         pdf_path, mark_path = resolve_annotated_pdf_pair(note_file)
-        pdf_stat = pdf_path.stat()
         pages_mode = normalize_annotated_pdf_pages_mode(ANNOTATED_PDF_PAGES_MODE)
         color_mode = normalize_annotated_pdf_color_mode(ANNOTATED_PDF_COLOR_MODE)
-        if mark_path is not None and mark_path.exists():
+        if pdf_path.exists() and mark_path is not None and mark_path.exists():
+            pdf_stat = pdf_path.stat()
             mark_stat = mark_path.stat()
             return (
                 f"{mark_stat.st_mtime_ns}:{mark_stat.st_size}:"
                 f"{pdf_stat.st_mtime_ns}:{pdf_stat.st_size}:"
                 f"{pages_mode}:{color_mode}"
             )
+        if mark_path is not None and mark_path.exists():
+            mark_stat = mark_path.stat()
+            return f"{mark_stat.st_mtime_ns}:{mark_stat.st_size}:{pages_mode}:{color_mode}"
+        pdf_stat = pdf_path.stat()
         return f"{pdf_stat.st_mtime_ns}:{pdf_stat.st_size}:{pages_mode}:{color_mode}"
 
     stat = note_file.stat()
@@ -775,19 +783,47 @@ def convert_annotated_pdf_to_pdf(
     )
 
     pdf_path, mark_path = resolve_annotated_pdf_pair(source_path)
-    if not pdf_path.exists():
-        raise FileNotFoundError(f"Source PDF not found for annotated PDF sync: {pdf_path}")
-
     destination_pdf_file.parent.mkdir(parents=True, exist_ok=True)
+
+    overlays: dict[int, bytes] = {}
+    if mark_path is not None and mark_path.exists():
+        overlays = extract_mark_page_overlays(mark_path, color_mode=effective_color_mode)
+
+    if not pdf_path.exists():
+        if not overlays:
+            raise FileNotFoundError(
+                f"Source PDF not found ({pdf_path.name}). Please download the base PDF in Supernote Partner first."
+            )
+        log(
+            f"Base PDF '{pdf_path.name}' is not downloaded locally yet; "
+            f"building annotated PDF from {mark_path.name} ({len(overlays)} annotated page(s))."
+        )
+        from PIL import Image
+        out_doc = fitz.open()
+        try:
+            selected_page_numbers = sorted(overlays.keys())
+            for page_num in selected_page_numbers:
+                png_bytes = overlays[page_num]
+                with Image.open(io.BytesIO(png_bytes)) as rgba_img:
+                    white_bg = Image.new("RGB", rgba_img.size, (255, 255, 255))
+                    white_bg.paste(rgba_img, mask=rgba_img.split()[3])
+                    if effective_color_mode == "bw":
+                        white_bg = white_bg.convert("L")
+                    page_buf = io.BytesIO()
+                    white_bg.save(page_buf, format="PNG")
+                    w, h = white_bg.size
+                out_page = out_doc.new_page(width=float(w) * 72.0 / 200.0, height=float(h) * 72.0 / 200.0)
+                out_page.insert_image(out_page.rect, stream=page_buf.getvalue())
+            out_doc.save(destination_pdf_file, garbage=3, deflate=True)
+        finally:
+            out_doc.close()
+        return selected_page_numbers
+
     log(
         f"Processing annotated PDF: {pdf_path} "
         f"(mark={mark_path.name if mark_path else 'none'}, "
         f"pages_mode={effective_pages_mode}, color_mode={effective_color_mode})"
     )
-
-    overlays: dict[int, bytes] = {}
-    if mark_path is not None and mark_path.exists():
-        overlays = extract_mark_page_overlays(mark_path, color_mode=effective_color_mode)
 
     src_doc = fitz.open(pdf_path)
     try:
@@ -4181,7 +4217,8 @@ def discover_syncable_files_in_source(source_dir: Path) -> list[Path]:
     """
     Discover all syncable files in `source_dir`:
     - `*.note` files
-    - annotated `*.pdf` files (paired with `<name>.pdf.mark` / `<name>.mark` or containing PDF annotations)
+    - `*.pdf` files (including those paired with `<name>.pdf.mark` / `<name>.mark`)
+    - standalone `*.mark` files when the companion `.pdf` has not been downloaded locally yet
     """
     discovered: dict[str, Path] = {}
     for note_file in sorted(source_dir.rglob("*.note")):
@@ -4191,13 +4228,12 @@ def discover_syncable_files_in_source(source_dir: Path) -> list[Path]:
         pdf_path, _ = resolve_annotated_pdf_pair(mark_file)
         if pdf_path.is_file():
             discovered[str(pdf_path)] = pdf_path
+        else:
+            discovered[str(mark_file)] = mark_file
 
     for pdf_file in sorted(source_dir.rglob("*.pdf")):
         key = str(pdf_file)
-        if key in discovered:
-            continue
-        _, mark_path = resolve_annotated_pdf_pair(pdf_file)
-        if mark_path is not None or pdf_has_native_annotations(pdf_file):
+        if key not in discovered:
             discovered[key] = pdf_file
 
     return sorted(discovered.values())
@@ -4212,10 +4248,16 @@ def select_note_files_in_source(
         return all_notes
 
     raw_target = str(note_file_filter).strip()
-    if raw_target.lower().endswith(".pdf.mark"):
-        raw_target = raw_target[:-5]
+    candidate_raw_path = Path(raw_target).expanduser()
+    if not candidate_raw_path.exists():
+        if raw_target.lower().endswith(".pdf.mark"):
+            raw_target = raw_target[:-5]
+        elif raw_target.lower().endswith(".mark"):
+            raw_target = raw_target[:-5] + ".pdf"
     elif raw_target.lower().endswith(".mark"):
-        raw_target = raw_target[:-5] + ".pdf"
+        pdf_candidate, _ = resolve_annotated_pdf_pair(candidate_raw_path)
+        if pdf_candidate.exists():
+            raw_target = str(pdf_candidate)
 
     target = raw_target
     target_folded = target.casefold()

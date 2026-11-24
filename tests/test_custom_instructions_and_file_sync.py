@@ -215,7 +215,7 @@ def test_cloud_ocr_skips_blank_pages_locally_without_external_upload(
     assert transcriptions[2] == "Transcribed page 2"
 
 
-def test_discover_syncable_files_includes_annotated_pdfs_and_ignores_plain_pdfs(
+def test_discover_syncable_files_includes_pdfs_and_standalone_marks(
     load_sync_module,
     tmp_path: Path,
 ) -> None:
@@ -230,21 +230,21 @@ def test_discover_syncable_files_includes_annotated_pdfs_and_ignores_plain_pdfs(
 
     annotated_pdf = source_dir / "Paper.pdf"
     annotated_mark = source_dir / "Paper.pdf.mark"
-    plain_pdf = source_dir / "Unannotated.pdf"
+    standalone_mark = source_dir / "CloudOnly.pdf.mark"
 
-    for target_pdf in (annotated_pdf, plain_pdf):
-        doc = fitz.open()
-        try:
-            p = doc.new_page(width=300, height=400)
-            p.insert_text((30, 60), "Base PDF text", fontsize=14)
-            doc.save(target_pdf)
-        finally:
-            doc.close()
+    doc = fitz.open()
+    try:
+        p = doc.new_page(width=300, height=400)
+        p.insert_text((30, 60), "Base PDF text", fontsize=14)
+        doc.save(annotated_pdf)
+    finally:
+        doc.close()
 
     annotated_mark.write_bytes(b"mark-bytes")
+    standalone_mark.write_bytes(b"standalone-mark-bytes")
 
     discovered = module.discover_syncable_files_in_source(source_dir)
-    assert discovered == [note_file, annotated_pdf]
+    assert discovered == [standalone_mark, note_file, annotated_pdf]
 
 
 def test_convert_annotated_pdf_supports_annotated_only_all_pages_color_and_bw(

@@ -6,6 +6,7 @@
 import SwiftUI
 import Combine
 import AppKit
+import PDFKit
 
 
 enum NoteFileSyncStatus: Int, Equatable {
@@ -241,6 +242,17 @@ struct MenuSetupStatusView: View {
         return nil
     }
 
+    private func companionPDFPath(forMarkURL markURL: URL) -> URL {
+        let dirURL = markURL.deletingLastPathComponent()
+        let filename = markURL.lastPathComponent
+        if filename.lowercased().hasSuffix(".pdf.mark") {
+            let pdfName = String(filename.dropLast(5))
+            return dirURL.appendingPathComponent(pdfName).resolvingSymlinksInPath()
+        }
+        let stem = markURL.deletingPathExtension().lastPathComponent
+        return dirURL.appendingPathComponent("\(stem).pdf").resolvingSymlinksInPath()
+    }
+
     private func matchesRecordedStat(atPath path: String, recordedMtimeNs: Int64, recordedSize: Int64) -> Bool {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let currentSize = (attrs[.size] as? NSNumber)?.int64Value,
@@ -281,11 +293,19 @@ struct MenuSetupStatusView: View {
                 || !matchesRecordedStat(atPath: path, recordedMtimeNs: pdfMtimeNs, recordedSize: pdfSize)
         }
 
-        guard parts.count == 2,
+        guard parts.count == 2 || parts.count == 4,
               let recordedMtimeNs = Int64(parts[0]),
               let recordedSize = Int64(parts[1])
         else {
             return true
+        }
+        if parts.count == 4 {
+            let recordedPagesMode = String(parts[2])
+            let recordedColorMode = String(parts[3])
+            if recordedPagesMode != model.selectedAnnotatedPDFPagesMode.rawValue
+                || recordedColorMode != model.selectedAnnotatedPDFColorMode.rawValue {
+                return true
+            }
         }
         return !matchesRecordedStat(atPath: path, recordedMtimeNs: recordedMtimeNs, recordedSize: recordedSize)
     }
@@ -302,7 +322,14 @@ struct MenuSetupStatusView: View {
 
         let vaultURL = URL(fileURLWithPath: (rawVault as NSString).expandingTildeInPath).resolvingSymlinksInPath()
         let folderName = noteURL.deletingLastPathComponent().lastPathComponent
-        let fileStem = noteURL.deletingPathExtension().lastPathComponent
+        let rawFilename = noteURL.lastPathComponent
+        let fileStem: String
+        if rawFilename.lowercased().hasSuffix(".pdf.mark") {
+            let pdfName = String(rawFilename.dropLast(5))
+            fileStem = (pdfName as NSString).deletingPathExtension
+        } else {
+            fileStem = noteURL.deletingPathExtension().lastPathComponent
+        }
         let rawName: String
         if folderName == sourceRootURL.lastPathComponent {
             rawName = fileStem
@@ -344,25 +371,37 @@ struct MenuSetupStatusView: View {
         let stateDict = loadProcessedState(for: notebook)
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
         var results: [NoteFileMenuItem] = []
+        var seenTargetPaths = Set<String>()
 
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
-            let resolvedURL = fileURL.resolvingSymlinksInPath()
-            let resolvedPath = resolvedURL.path
-            let standardizedPath = fileURL.standardizedFileURL.path
-            let recordedSignature = stateDict[resolvedPath] ?? stateDict[standardizedPath]
+            let resolvedURL: URL
             let markPath: String?
 
             if ext == "note" {
+                resolvedURL = fileURL.resolvingSymlinksInPath()
                 markPath = nil
             } else if ext == "pdf" {
+                resolvedURL = fileURL.resolvingSymlinksInPath()
                 markPath = companionMarkPath(forPDFURL: resolvedURL)
-                guard markPath != nil || recordedSignature != nil else {
+            } else if ext == "mark" {
+                let candidatePDF = companionPDFPath(forMarkURL: fileURL)
+                if FileManager.default.fileExists(atPath: candidatePDF.path) {
+                    // The .pdf itself will be enumerated; skip duplicate
                     continue
                 }
+                resolvedURL = fileURL.resolvingSymlinksInPath()
+                markPath = nil
             } else {
                 continue
             }
+
+            let resolvedPath = resolvedURL.path
+            guard seenTargetPaths.insert(resolvedPath).inserted else {
+                continue
+            }
+            let standardizedPath = resolvedURL.standardizedFileURL.path
+            let recordedSignature = stateDict[resolvedPath] ?? stateDict[standardizedPath]
 
             let relativeLabel: String
             if resolvedPath.hasPrefix(rootPrefix) {
