@@ -8,11 +8,38 @@ import Combine
 import AppKit
 
 
+enum NoteFileSyncStatus: Int, Equatable {
+    case new = 0
+    case modified = 1
+    case synced = 2
+}
+
+struct NoteFileMenuItem: Identifiable, Equatable {
+    let path: String
+    let relativeLabel: String
+    let status: NoteFileSyncStatus
+
+    var id: String { path }
+
+    var menuTitle: String {
+        switch status {
+        case .new:
+            return "🆕 \(relativeLabel) (New)"
+        case .modified:
+            return "✏️ \(relativeLabel) (Modified)"
+        case .synced:
+            return relativeLabel
+        }
+    }
+}
+
 struct MenuSetupStatusView: View {
     @StateObject private var model = SettingsViewModel()
     @ObservedObject private var runner = CommandRunner.shared
 
     var body: some View {
+        let _ = runner.fileListRefreshToken
+
         Group {
             if runner.isSyncing {
                 if let fraction = runner.syncFractionCompleted {
@@ -28,6 +55,8 @@ struct MenuSetupStatusView: View {
                 if !runner.syncContextSummary.isEmpty {
                     Text(runner.syncContextSummary)
                 }
+            } else if runner.isRefreshingFiles {
+                Text("🔄 Refreshing files from Supernote Partner…")
             } else if model.setupReady {
                 Button("✅ Ready to sync") {
                     SettingsWindowController.shared.showSetup()
@@ -63,7 +92,7 @@ struct MenuSetupStatusView: View {
                     SettingsWindowController.shared.showSetup()
                 }
             }
-            .disabled(runner.isSyncing)
+            .disabled(runner.isSyncing || runner.isRefreshingFiles)
 
             Menu("Sync Folder") {
                 if model.notebooks.isEmpty {
@@ -76,8 +105,13 @@ struct MenuSetupStatusView: View {
                             ? "Unnamed Folder"
                             : notebook.name.trimmingCharacters(in: .whitespacesAndNewlines)
                         let files = noteFiles(for: notebook)
+                        let pendingFiles = files.filter { $0.status != .synced }
+                        let syncedFiles = files.filter { $0.status == .synced }
+                        let folderMenuLabel = pendingFiles.isEmpty
+                            ? folderName
+                            : "\(folderName) (\(pendingFiles.count) new/changed)"
 
-                        Menu(folderName) {
+                        Menu(folderMenuLabel) {
                             Button("Sync Entire Folder") {
                                 let currentModel = SettingsViewModel()
 
@@ -94,8 +128,29 @@ struct MenuSetupStatusView: View {
                             if files.isEmpty {
                                 Text("No .note files found")
                             } else {
-                                ForEach(files, id: \.path) { file in
-                                    Button(file.label) {
+                                ForEach(pendingFiles) { file in
+                                    Button(file.menuTitle) {
+                                        let currentModel = SettingsViewModel()
+
+                                        if currentModel.setupReady {
+                                            CommandRunner.shared.runSyncNow(
+                                                model: currentModel,
+                                                folderName: folderName,
+                                                noteFilePath: file.path
+                                            )
+                                        } else {
+                                            SettingsWindowController.shared.showSetup()
+                                        }
+                                    }
+                                    .disabled(runner.isSyncing)
+                                }
+
+                                if !pendingFiles.isEmpty && !syncedFiles.isEmpty {
+                                    Divider()
+                                }
+
+                                ForEach(syncedFiles) { file in
+                                    Button(file.menuTitle) {
                                         let currentModel = SettingsViewModel()
 
                                         if currentModel.setupReady {
@@ -126,8 +181,20 @@ struct MenuSetupStatusView: View {
                         }
                     }
                     .disabled(runner.isSyncing)
+
+                    Button(runner.isRefreshingFiles ? "🔄 Refreshing Files…" : "🔄 Refresh Files from Supernote Partner") {
+                        let currentModel = SettingsViewModel()
+                        CommandRunner.shared.refreshFilesFromSupernotePartner(model: currentModel)
+                    }
+                    .disabled(runner.isSyncing || runner.isRefreshingFiles)
                 }
             }
+
+            Button(runner.isRefreshingFiles ? "🔄 Refreshing Files…" : "🔄 Refresh Files from Supernote Partner") {
+                let currentModel = SettingsViewModel()
+                CommandRunner.shared.refreshFilesFromSupernotePartner(model: currentModel)
+            }
+            .disabled(runner.isSyncing || runner.isRefreshingFiles)
         }
         .onAppear {
             model.reloadIfChanged()
@@ -137,14 +204,92 @@ struct MenuSetupStatusView: View {
         }
     }
 
-    private func noteFiles(for notebook: NotebookConfig) -> [(label: String, path: String)] {
+    private func loadProcessedState(for notebook: NotebookConfig) -> [String: String] {
+        let rawStateFile = notebook.state_file.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawStateFile.isEmpty else {
+            return [:]
+        }
+
+        let expandedState = (rawStateFile as NSString).expandingTildeInPath
+        let stateURL: URL
+        if expandedState.hasPrefix("/") {
+            stateURL = URL(fileURLWithPath: expandedState)
+        } else {
+            stateURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/Supernote Obsidian Sync")
+                .appendingPathComponent(expandedState)
+        }
+
+        guard let data = try? Data(contentsOf: stateURL),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+        else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func isFileModified(atPath path: String, recordedSignature: String) -> Bool {
+        let parts = recordedSignature.split(separator: ":")
+        guard parts.count == 2,
+              let recordedMtimeNs = Int64(parts[0]),
+              let recordedSize = Int64(parts[1]),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let currentSize = (attrs[.size] as? NSNumber)?.int64Value,
+              let modDate = attrs[.modificationDate] as? Date
+        else {
+            return true
+        }
+
+        if currentSize != recordedSize {
+            return true
+        }
+
+        let recordedSeconds = Double(recordedMtimeNs) / 1_000_000_000.0
+        let currentSeconds = modDate.timeIntervalSince1970
+        return abs(currentSeconds - recordedSeconds) > 0.005
+    }
+
+    private func expectedObsidianMarkdownExists(
+        forNoteURL noteURL: URL,
+        sourceRootURL: URL,
+        notebook: NotebookConfig
+    ) -> Bool {
+        let rawVault = model.vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawVault.isEmpty else {
+            return false
+        }
+
+        let vaultURL = URL(fileURLWithPath: (rawVault as NSString).expandingTildeInPath).resolvingSymlinksInPath()
+        let folderName = noteURL.deletingLastPathComponent().lastPathComponent
+        let fileStem = noteURL.deletingPathExtension().lastPathComponent
+        let rawName: String
+        if folderName == sourceRootURL.lastPathComponent {
+            rawName = fileStem
+        } else {
+            rawName = "\(folderName) - \(fileStem)"
+        }
+
+        let forbidden = CharacterSet(charactersIn: "\\/:*?\"<>|")
+        let cleanedScalars = rawName.unicodeScalars.filter { !forbidden.contains($0) }
+        let safeStem = String(String.UnicodeScalarView(cleanedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalStem = safeStem.isEmpty ? "Untitled Supernote" : safeStem
+
+        let noteFolder = notebook.obsidian_note_folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mdURL = vaultURL
+            .appendingPathComponent(noteFolder)
+            .appendingPathComponent("\(finalStem).md")
+        return FileManager.default.fileExists(atPath: mdURL.path)
+    }
+
+    private func noteFiles(for notebook: NotebookConfig) -> [NoteFileMenuItem] {
         let rawPath = notebook.source_dir.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawPath.isEmpty else {
             return []
         }
 
         let expandedPath = (rawPath as NSString).expandingTildeInPath
-        let rootURL = URL(fileURLWithPath: expandedPath, isDirectory: true).standardizedFileURL
+        let rootURL = URL(fileURLWithPath: expandedPath, isDirectory: true).resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: rootURL.path),
               let enumerator = FileManager.default.enumerator(
                   at: rootURL,
@@ -155,25 +300,56 @@ struct MenuSetupStatusView: View {
             return []
         }
 
+        let stateDict = loadProcessedState(for: notebook)
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-        var results: [(label: String, path: String)] = []
+        var results: [NoteFileMenuItem] = []
 
         for case let fileURL as URL in enumerator {
             guard fileURL.pathExtension.lowercased() == "note" else {
                 continue
             }
+            let resolvedURL = fileURL.resolvingSymlinksInPath()
+            let resolvedPath = resolvedURL.path
             let standardizedPath = fileURL.standardizedFileURL.path
             let relativeLabel: String
-            if standardizedPath.hasPrefix(rootPrefix) {
+            if resolvedPath.hasPrefix(rootPrefix) {
+                relativeLabel = String(resolvedPath.dropFirst(rootPrefix.count))
+            } else if standardizedPath.hasPrefix(rootPrefix) {
                 relativeLabel = String(standardizedPath.dropFirst(rootPrefix.count))
             } else {
                 relativeLabel = fileURL.lastPathComponent
             }
-            results.append((label: relativeLabel, path: standardizedPath))
+
+            let recordedSignature = stateDict[resolvedPath] ?? stateDict[standardizedPath]
+            let mdExists = expectedObsidianMarkdownExists(
+                forNoteURL: resolvedURL,
+                sourceRootURL: rootURL,
+                notebook: notebook
+            )
+
+            let status: NoteFileSyncStatus
+            if let recordedSignature, mdExists {
+                status = isFileModified(atPath: resolvedPath, recordedSignature: recordedSignature)
+                    ? .modified
+                    : .synced
+            } else {
+                status = .new
+            }
+
+            results.append(
+                NoteFileMenuItem(
+                    path: resolvedPath,
+                    relativeLabel: relativeLabel,
+                    status: status
+                )
+            )
         }
 
-        return results.sorted {
-            $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending
+        return results.sorted { lhs, rhs in
+            if lhs.status != rhs.status {
+                return lhs.status.rawValue < rhs.status.rawValue
+            }
+            return lhs.relativeLabel.localizedCaseInsensitiveCompare(rhs.relativeLabel) == .orderedAscending
         }
     }
 }
@@ -224,6 +400,8 @@ struct SupernoteObsidianSyncApp: App {
                 } else {
                     Label("Supsidian…", systemImage: "arrow.triangle.2.circlepath")
                 }
+            } else if runner.isRefreshingFiles {
+                Label("Supsidian…", systemImage: "arrow.triangle.2.circlepath")
             } else {
                 Label("Supsidian", systemImage: "long.text.page.and.pencil")
             }
@@ -236,6 +414,8 @@ final class CommandRunner: ObservableObject {
     static let shared = CommandRunner()
 
     @Published var isSyncing = false
+    @Published var isRefreshingFiles = false
+    @Published var fileListRefreshToken = UUID()
     @Published var syncFractionCompleted: Double? = nil
     @Published var syncStageSummary = ""
     @Published var syncContextSummary = ""
@@ -470,9 +650,54 @@ final class CommandRunner: ObservableObject {
 
                 self.lastSyncSummary = summaryLabel
                 self.syncStageSummary = summaryLabel
+                self.fileListRefreshToken = UUID()
 
                 if !result.succeeded {
                     self.showLastSyncDetails()
+                }
+            }
+        }
+    }
+
+    func refreshFilesFromSupernotePartner(model: SettingsViewModel) {
+        guard !isSyncing && !isRefreshingFiles else { return }
+
+        // Immediately rescan local folders so any files already on disk appear right away
+        fileListRefreshToken = UUID()
+
+        let partnerApp = model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Supernote Partner"
+            : model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedDelay = Int(model.supernotePartnerSyncDelaySeconds.trimmingCharacters(in: .whitespacesAndNewlines))
+        let delaySeconds: Int
+        if let parsedDelay,
+           parsedDelay > 0,
+           !UInt64(parsedDelay).multipliedReportingOverflow(by: 1_000_000_000).overflow {
+            delaySeconds = min(parsedDelay, 10)
+        } else {
+            delaySeconds = 6
+        }
+
+        isRefreshingFiles = true
+
+        Task {
+            let openResult = await CommandRunner.openApplicationOrPath(partnerApp)
+            if openResult.succeeded {
+                let (sleepNanoseconds, overflow) = UInt64(delaySeconds).multipliedReportingOverflow(by: 1_000_000_000)
+                if !overflow && sleepNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: sleepNanoseconds)
+                }
+            }
+
+            await MainActor.run {
+                self.isRefreshingFiles = false
+                self.fileListRefreshToken = UUID()
+                if openResult.succeeded {
+                    self.lastSyncFailed = false
+                    self.lastSyncSummary = "✅ Files refreshed from Supernote Partner"
+                } else {
+                    self.lastSyncFailed = false
+                    self.lastSyncSummary = "✅ Local file list refreshed"
                 }
             }
         }
