@@ -1819,6 +1819,15 @@ final class SyncEditViewModel: ObservableObject {
         statusMessage = "Added \(activeTool.shortLabel) region on Page \(pageNumber)."
     }
 
+    func updateRegion(onPage pageNumber: Int, regionID: String, box2D: [Int]) {
+        guard let pageIdx = pages.firstIndex(where: { $0.page_number == pageNumber }),
+              let regIdx = pages[pageIdx].regions.firstIndex(where: { $0.id == regionID })
+        else {
+            return
+        }
+        pages[pageIdx].regions[regIdx].box_2d = box2D
+    }
+
     func removeRegion(onPage pageNumber: Int, regionID: String) {
         guard let idx = pages.firstIndex(where: { $0.page_number == pageNumber }) else {
             return
@@ -1876,14 +1885,53 @@ final class SyncEditViewModel: ObservableObject {
     }
 }
 
+enum SyncEditResizeHandle: CaseIterable {
+    case topLeft
+    case top
+    case topRight
+    case right
+    case bottomRight
+    case bottom
+    case bottomLeft
+    case left
+
+    func point(in rect: CGRect) -> CGPoint {
+        switch self {
+        case .topLeft:
+            return CGPoint(x: rect.minX, y: rect.minY)
+        case .top:
+            return CGPoint(x: rect.midX, y: rect.minY)
+        case .topRight:
+            return CGPoint(x: rect.maxX, y: rect.minY)
+        case .right:
+            return CGPoint(x: rect.maxX, y: rect.midY)
+        case .bottomRight:
+            return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .bottom:
+            return CGPoint(x: rect.midX, y: rect.maxY)
+        case .bottomLeft:
+            return CGPoint(x: rect.minX, y: rect.maxY)
+        case .left:
+            return CGPoint(x: rect.minX, y: rect.midY)
+        }
+    }
+}
+
+private enum SyncEditDragInteraction {
+    case creatingNew(start: CGPoint, current: CGPoint)
+    case resizing(regionID: String, handle: SyncEditResizeHandle, initialBox: [Int])
+    case moving(regionID: String, initialBox: [Int])
+}
+
 struct SyncEditPageCanvasView: View {
     let page: SyncEditPreviewPage
     let activeTool: SyncEditRegionKind
     let onAddRegion: ([Int]) -> Void
+    let onUpdateRegion: (String, [Int]) -> Void
     let onRemoveRegion: (String) -> Void
 
-    @State private var dragStart: CGPoint?
-    @State private var dragCurrent: CGPoint?
+    @State private var interaction: SyncEditDragInteraction?
+    @State private var selectedRegionID: String?
 
     var body: some View {
         GeometryReader { geo in
@@ -1906,18 +1954,20 @@ struct SyncEditPageCanvasView: View {
                         )
                         .position(x: fitRect.midX, y: fitRect.midY)
 
-                    // Saved regions overlay
+                    // Saved regions overlay with corner/edge resize handles
                     ForEach(Array(page.regions.enumerated()), id: \.element.id) { index, region in
                         let rect = Self.denormalizeBox(region.box_2d, in: fitRect)
+                        let isSelected = selectedRegionID == region.id
+
                         ZStack(alignment: .topLeading) {
                             Rectangle()
-                                .fill(region.kind.color.opacity(0.18))
+                                .fill(region.kind.color.opacity(isSelected ? 0.24 : 0.16))
                                 .overlay(
                                     Rectangle()
-                                        .stroke(region.kind.color, lineWidth: 2)
+                                        .stroke(region.kind.color, lineWidth: isSelected ? 2.5 : 2)
                                 )
 
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Text("#\(index + 1) \(region.kind.shortLabel)")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(.white)
@@ -1940,10 +1990,24 @@ struct SyncEditPageCanvasView: View {
                         }
                         .frame(width: max(12, rect.width), height: max(12, rect.height))
                         .position(x: rect.midX, y: rect.midY)
+
+                        // Corner & edge resize handles
+                        ForEach(SyncEditResizeHandle.allCases, id: \.self) { handle in
+                            let pt = handle.point(in: rect)
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 11, height: 11)
+                                .overlay(
+                                    Circle()
+                                        .stroke(region.kind.color, lineWidth: 2.2)
+                                )
+                                .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 1)
+                                .position(x: pt.x, y: pt.y)
+                        }
                     }
 
-                    // Active drag rubberband
-                    if let start = dragStart, let current = dragCurrent {
+                    // Active new-region rubberband
+                    if case let .creatingNew(start, current) = interaction {
                         let clampedStart = Self.clampPoint(start, to: fitRect)
                         let clampedCurrent = Self.clampPoint(current, to: fitRect)
                         let activeRect = CGRect(
@@ -1967,39 +2031,81 @@ struct SyncEditPageCanvasView: View {
                 }
                 .contentShape(Rectangle())
                 .gesture(
-                    DragGesture(minimumDistance: 4)
+                    DragGesture(minimumDistance: 2)
                         .onChanged { value in
-                            if dragStart == nil {
-                                dragStart = value.startLocation
+                            guard fitRect.width > 10, fitRect.height > 10 else { return }
+
+                            if interaction == nil {
+                                // 1. Check if drag started on any region's corner/edge resize handle
+                                if let hit = Self.hitTestHandle(at: value.startLocation, regions: page.regions, fitRect: fitRect) {
+                                    selectedRegionID = hit.region.id
+                                    interaction = .resizing(
+                                        regionID: hit.region.id,
+                                        handle: hit.handle,
+                                        initialBox: hit.region.box_2d
+                                    )
+                                } else if let hitRegion = Self.hitTestRegionBody(at: value.startLocation, regions: page.regions, fitRect: fitRect) {
+                                    // 2. Or inside an existing region body to move it
+                                    selectedRegionID = hitRegion.id
+                                    interaction = .moving(
+                                        regionID: hitRegion.id,
+                                        initialBox: hitRegion.box_2d
+                                    )
+                                } else {
+                                    // 3. Otherwise start drawing a new rectangle
+                                    selectedRegionID = nil
+                                    interaction = .creatingNew(start: value.startLocation, current: value.location)
+                                }
                             }
-                            dragCurrent = value.location
+
+                            switch interaction {
+                            case .creatingNew(let start, _):
+                                interaction = .creatingNew(start: start, current: value.location)
+
+                            case .resizing(let regionID, let handle, let initialBox):
+                                let dxNorm = Int(((value.translation.width / fitRect.width) * 1000.0).rounded())
+                                let dyNorm = Int(((value.translation.height / fitRect.height) * 1000.0).rounded())
+                                let updatedBox = Self.resizedBox(initialBox: initialBox, handle: handle, dx: dxNorm, dy: dyNorm)
+                                onUpdateRegion(regionID, updatedBox)
+
+                            case .moving(let regionID, let initialBox):
+                                let dxNorm = Int(((value.translation.width / fitRect.width) * 1000.0).rounded())
+                                let dyNorm = Int(((value.translation.height / fitRect.height) * 1000.0).rounded())
+                                let updatedBox = Self.movedBox(initialBox: initialBox, dx: dxNorm, dy: dyNorm)
+                                onUpdateRegion(regionID, updatedBox)
+
+                            case .none:
+                                break
+                            }
                         }
                         .onEnded { value in
                             defer {
-                                dragStart = nil
-                                dragCurrent = nil
+                                interaction = nil
                             }
                             guard fitRect.width > 10, fitRect.height > 10 else { return }
-                            let start = Self.clampPoint(value.startLocation, to: fitRect)
-                            let end = Self.clampPoint(value.location, to: fitRect)
-                            let minX = min(start.x, end.x)
-                            let maxX = max(start.x, end.x)
-                            let minY = min(start.y, end.y)
-                            let maxY = max(start.y, end.y)
-                            guard (maxX - minX) >= 12, (maxY - minY) >= 12 else { return }
 
-                            let xmin = Int(((minX - fitRect.minX) / fitRect.width * 1000.0).rounded())
-                            let xmax = Int(((maxX - fitRect.minX) / fitRect.width * 1000.0).rounded())
-                            let ymin = Int(((minY - fitRect.minY) / fitRect.height * 1000.0).rounded())
-                            let ymax = Int(((maxY - fitRect.minY) / fitRect.height * 1000.0).rounded())
-                            let clampedBox = [
-                                max(0, min(1000, ymin)),
-                                max(0, min(1000, xmin)),
-                                max(0, min(1000, ymax)),
-                                max(0, min(1000, xmax))
-                            ]
-                            if clampedBox[0] < clampedBox[2] && clampedBox[1] < clampedBox[3] {
-                                onAddRegion(clampedBox)
+                            if case .creatingNew(let startRaw, _) = interaction {
+                                let start = Self.clampPoint(startRaw, to: fitRect)
+                                let end = Self.clampPoint(value.location, to: fitRect)
+                                let minX = min(start.x, end.x)
+                                let maxX = max(start.x, end.x)
+                                let minY = min(start.y, end.y)
+                                let maxY = max(start.y, end.y)
+                                guard (maxX - minX) >= 12, (maxY - minY) >= 12 else { return }
+
+                                let xmin = Int(((minX - fitRect.minX) / fitRect.width * 1000.0).rounded())
+                                let xmax = Int(((maxX - fitRect.minX) / fitRect.width * 1000.0).rounded())
+                                let ymin = Int(((minY - fitRect.minY) / fitRect.height * 1000.0).rounded())
+                                let ymax = Int(((maxY - fitRect.minY) / fitRect.height * 1000.0).rounded())
+                                let clampedBox = [
+                                    max(0, min(1000, ymin)),
+                                    max(0, min(1000, xmin)),
+                                    max(0, min(1000, ymax)),
+                                    max(0, min(1000, xmax))
+                                ]
+                                if clampedBox[0] < clampedBox[2] && clampedBox[1] < clampedBox[3] {
+                                    onAddRegion(clampedBox)
+                                }
                             }
                         }
                 )
@@ -2017,8 +2123,96 @@ struct SyncEditPageCanvasView: View {
         }
     }
 
+    private static func hitTestHandle(
+        at point: CGPoint,
+        regions: [SyncEditRegionItem],
+        fitRect: CGRect
+    ) -> (region: SyncEditRegionItem, handle: SyncEditResizeHandle)? {
+        let hitRadius: CGFloat = 14
+        for region in regions.reversed() {
+            let rect = denormalizeBox(region.box_2d, in: fitRect)
+            for handle in SyncEditResizeHandle.allCases {
+                let hp = handle.point(in: rect)
+                let dist = hypot(point.x - hp.x, point.y - hp.y)
+                if dist <= hitRadius {
+                    return (region, handle)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func hitTestRegionBody(
+        at point: CGPoint,
+        regions: [SyncEditRegionItem],
+        fitRect: CGRect
+    ) -> SyncEditRegionItem? {
+        for region in regions.reversed() {
+            let rect = denormalizeBox(region.box_2d, in: fitRect)
+            // Leave top-left badge close button clickable
+            let deleteBadgeRect = CGRect(x: rect.minX, y: rect.minY, width: min(rect.width, 130), height: min(rect.height, 28))
+            if rect.contains(point) && !deleteBadgeRect.contains(point) {
+                return region
+            }
+        }
+        return nil
+    }
+
+    private static func resizedBox(
+        initialBox: [Int],
+        handle: SyncEditResizeHandle,
+        dx: Int,
+        dy: Int
+    ) -> [Int] {
+        guard initialBox.count == 4 else { return initialBox }
+        let minSize = 20
+        var ymin = initialBox[0]
+        var xmin = initialBox[1]
+        var ymax = initialBox[2]
+        var xmax = initialBox[3]
+
+        switch handle {
+        case .topLeft:
+            ymin = min(ymax - minSize, max(0, ymin + dy))
+            xmin = min(xmax - minSize, max(0, xmin + dx))
+        case .top:
+            ymin = min(ymax - minSize, max(0, ymin + dy))
+        case .topRight:
+            ymin = min(ymax - minSize, max(0, ymin + dy))
+            xmax = max(xmin + minSize, min(1000, xmax + dx))
+        case .right:
+            xmax = max(xmin + minSize, min(1000, xmax + dx))
+        case .bottomRight:
+            ymax = max(ymin + minSize, min(1000, ymax + dy))
+            xmax = max(xmin + minSize, min(1000, xmax + dx))
+        case .bottom:
+            ymax = max(ymin + minSize, min(1000, ymax + dy))
+        case .bottomLeft:
+            ymax = max(ymin + minSize, min(1000, ymax + dy))
+            xmin = min(xmax - minSize, max(0, xmin + dx))
+        case .left:
+            xmin = min(xmax - minSize, max(0, xmin + dx))
+        }
+        return [ymin, xmin, ymax, xmax]
+    }
+
+    private static func movedBox(
+        initialBox: [Int],
+        dx: Int,
+        dy: Int
+    ) -> [Int] {
+        guard initialBox.count == 4 else { return initialBox }
+        let height = initialBox[2] - initialBox[0]
+        let width = initialBox[3] - initialBox[1]
+        let clampedDX = min(max(dx, -initialBox[1]), 1000 - initialBox[3])
+        let clampedDY = min(max(dy, -initialBox[0]), 1000 - initialBox[2])
+        let newYMin = initialBox[0] + clampedDY
+        let newXMin = initialBox[1] + clampedDX
+        return [newYMin, newXMin, newYMin + height, newXMin + width]
+    }
+
     private static func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
-        let padding: CGFloat = 16
+        let padding: CGFloat = 12
         let availWidth = max(1, containerSize.width - padding * 2)
         let availHeight = max(1, containerSize.height - padding * 2)
         let scale = min(availWidth / imageSize.width, availHeight / imageSize.height)
@@ -2201,6 +2395,13 @@ struct SyncEditWindowView: View {
                             onAddRegion: { box in
                                 viewModel.addRegion(onPage: currentPage.page_number, box2D: box)
                             },
+                            onUpdateRegion: { regionID, box in
+                                viewModel.updateRegion(
+                                    onPage: currentPage.page_number,
+                                    regionID: regionID,
+                                    box2D: box
+                                )
+                            },
                             onRemoveRegion: { regionID in
                                 viewModel.removeRegion(onPage: currentPage.page_number, regionID: regionID)
                             }
@@ -2277,7 +2478,7 @@ struct SyncEditWindowView: View {
             .padding(.vertical, 12)
             .background(Color(nsColor: .controlBackgroundColor))
         }
-        .frame(minWidth: 960, minHeight: 680)
+        .frame(minWidth: 1120, minHeight: 820)
     }
 }
 
@@ -2288,14 +2489,18 @@ final class SyncEditWindowController: NSWindowController, NSWindowDelegate {
     private let viewModel = SyncEditViewModel()
 
     private init() {
+        let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 920)
+        let targetWidth = min(max(1280, visibleFrame.width * 0.84), visibleFrame.width - 40)
+        let targetHeight = min(max(920, visibleFrame.height * 0.90), visibleFrame.height - 40)
+
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1040, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Sync Edit Mode"
-        window.minSize = NSSize(width: 900, height: 640)
+        window.minSize = NSSize(width: 1120, height: 820)
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
         window.center()
