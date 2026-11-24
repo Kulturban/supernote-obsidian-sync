@@ -22,12 +22,28 @@ struct NoteFileMenuItem: Identifiable, Equatable {
 
     var id: String { path }
 
+    var isPDF: Bool {
+        let lower = relativeLabel.lowercased()
+        return lower.hasSuffix(".pdf") || lower.hasSuffix(".pdf.mark")
+    }
+
+    var systemImageName: String {
+        switch status {
+        case .new:
+            return isPDF ? "doc.richtext.fill" : "doc.badge.plus"
+        case .modified:
+            return "pencil.circle.fill"
+        case .synced:
+            return isPDF ? "doc.richtext" : "doc.text"
+        }
+    }
+
     var menuTitle: String {
         switch status {
         case .new:
-            return "🆕 \(relativeLabel) (New)"
+            return "\(relativeLabel)  •  New"
         case .modified:
-            return "✏️ \(relativeLabel) (Modified)"
+            return "\(relativeLabel)  •  Modified"
         case .synced:
             return relativeLabel
         }
@@ -112,8 +128,8 @@ struct MenuSetupStatusView: View {
                             ? folderName
                             : "\(folderName) (\(pendingFiles.count) new/changed)"
 
-                        Menu(folderMenuLabel) {
-                            Button("Sync Entire Folder") {
+                        Menu {
+                            Button {
                                 let currentModel = SettingsViewModel()
 
                                 if currentModel.setupReady {
@@ -121,84 +137,59 @@ struct MenuSetupStatusView: View {
                                 } else {
                                     SettingsWindowController.shared.showSetup()
                                 }
+                            } label: {
+                                Label("Sync Entire Folder", systemImage: "arrow.triangle.2.circlepath")
                             }
                             .disabled(runner.isSyncing)
+
+                            if !pendingFiles.isEmpty {
+                                Button {
+                                    let currentModel = SettingsViewModel()
+
+                                    if currentModel.setupReady {
+                                        CommandRunner.shared.runSyncNow(model: currentModel, folderName: folderName)
+                                    } else {
+                                        SettingsWindowController.shared.showSetup()
+                                    }
+                                } label: {
+                                    Label("Sync New & Modified (\(pendingFiles.count))", systemImage: "sparkles")
+                                }
+                                .disabled(runner.isSyncing)
+                            }
 
                             Divider()
 
                             if files.isEmpty {
-                                Text("No .note files found")
+                                Text("No files found in folder")
                             } else {
-                                ForEach(pendingFiles) { file in
-                                    Button(file.menuTitle) {
-                                        let currentModel = SettingsViewModel()
-
-                                        if currentModel.setupReady {
-                                            CommandRunner.shared.runSyncNow(
-                                                model: currentModel,
-                                                folderName: folderName,
-                                                noteFilePath: file.path
-                                            )
-                                        } else {
-                                            SettingsWindowController.shared.showSetup()
+                                if !pendingFiles.isEmpty {
+                                    Section("New & Modified (\(pendingFiles.count))") {
+                                        ForEach(pendingFiles) { file in
+                                            fileSubmenu(for: file, folderName: folderName)
                                         }
                                     }
-                                    .disabled(runner.isSyncing)
-
-                                    Button("   🖼️ Sync Edit Mode: \(file.relativeLabel)…") {
-                                        let currentModel = SettingsViewModel()
-                                        if currentModel.setupReady {
-                                            SyncEditWindowController.shared.open(
-                                                noteFilePath: file.path,
-                                                folderName: folderName
-                                            )
-                                        } else {
-                                            SettingsWindowController.shared.showSetup()
-                                        }
-                                    }
-                                    .disabled(runner.isSyncing)
                                 }
 
                                 if !pendingFiles.isEmpty && !syncedFiles.isEmpty {
                                     Divider()
                                 }
 
-                                ForEach(syncedFiles) { file in
-                                    Button(file.menuTitle) {
-                                        let currentModel = SettingsViewModel()
-
-                                        if currentModel.setupReady {
-                                            CommandRunner.shared.runSyncNow(
-                                                model: currentModel,
-                                                folderName: folderName,
-                                                noteFilePath: file.path
-                                            )
-                                        } else {
-                                            SettingsWindowController.shared.showSetup()
+                                if !syncedFiles.isEmpty {
+                                    Section("Synced (\(syncedFiles.count))") {
+                                        ForEach(syncedFiles) { file in
+                                            fileSubmenu(for: file, folderName: folderName)
                                         }
                                     }
-                                    .disabled(runner.isSyncing)
-
-                                    Button("   🖼️ Sync Edit Mode: \(file.relativeLabel)…") {
-                                        let currentModel = SettingsViewModel()
-                                        if currentModel.setupReady {
-                                            SyncEditWindowController.shared.open(
-                                                noteFilePath: file.path,
-                                                folderName: folderName
-                                            )
-                                        } else {
-                                            SettingsWindowController.shared.showSetup()
-                                        }
-                                    }
-                                    .disabled(runner.isSyncing)
                                 }
                             }
+                        } label: {
+                            Label(folderMenuLabel, systemImage: pendingFiles.isEmpty ? "folder" : "folder.fill.badge.plus")
                         }
                     }
 
                     Divider()
 
-                    Button("Sync All Folders") {
+                    Button {
                         let currentModel = SettingsViewModel()
 
                         if currentModel.setupReady {
@@ -206,20 +197,32 @@ struct MenuSetupStatusView: View {
                         } else {
                             SettingsWindowController.shared.showSetup()
                         }
+                    } label: {
+                        Label("Sync All Folders", systemImage: "arrow.triangle.2.circlepath.circle")
                     }
                     .disabled(runner.isSyncing)
 
-                    Button(runner.isRefreshingFiles ? "🔄 Refreshing Files…" : "🔄 Refresh Files from Supernote Partner") {
+                    Button {
                         let currentModel = SettingsViewModel()
                         CommandRunner.shared.refreshFilesFromSupernotePartner(model: currentModel)
+                    } label: {
+                        Label(
+                            runner.isRefreshingFiles ? "Refreshing Files…" : "Refresh Files from Supernote Partner",
+                            systemImage: "arrow.clockwise"
+                        )
                     }
                     .disabled(runner.isSyncing || runner.isRefreshingFiles)
                 }
             }
 
-            Button(runner.isRefreshingFiles ? "🔄 Refreshing Files…" : "🔄 Refresh Files from Supernote Partner") {
+            Button {
                 let currentModel = SettingsViewModel()
                 CommandRunner.shared.refreshFilesFromSupernotePartner(model: currentModel)
+            } label: {
+                Label(
+                    runner.isRefreshingFiles ? "Refreshing Files…" : "Refresh Files from Supernote Partner",
+                    systemImage: "arrow.clockwise"
+                )
             }
             .disabled(runner.isSyncing || runner.isRefreshingFiles)
         }
@@ -228,6 +231,44 @@ struct MenuSetupStatusView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .supsidianSettingsDidChange)) { _ in
             model.load()
+        }
+    }
+
+    @ViewBuilder
+    private func fileSubmenu(for file: NoteFileMenuItem, folderName: String) -> some View {
+        Menu {
+            Button {
+                let currentModel = SettingsViewModel()
+                if currentModel.setupReady {
+                    CommandRunner.shared.runSyncNow(
+                        model: currentModel,
+                        folderName: folderName,
+                        noteFilePath: file.path
+                    )
+                } else {
+                    SettingsWindowController.shared.showSetup()
+                }
+            } label: {
+                Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(runner.isSyncing)
+
+            Button {
+                let currentModel = SettingsViewModel()
+                if currentModel.setupReady {
+                    SyncEditWindowController.shared.open(
+                        noteFilePath: file.path,
+                        folderName: folderName
+                    )
+                } else {
+                    SettingsWindowController.shared.showSetup()
+                }
+            } label: {
+                Label("Sync Edit Mode (Select Images / Ignore Areas)…", systemImage: "crop")
+            }
+            .disabled(runner.isSyncing)
+        } label: {
+            Label(file.menuTitle, systemImage: file.systemImageName)
         }
     }
 
