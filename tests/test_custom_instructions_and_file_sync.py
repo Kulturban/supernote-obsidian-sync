@@ -326,3 +326,99 @@ def test_convert_annotated_pdf_supports_annotated_only_all_pages_color_and_bw(
 
     assert len({sig_annotated_color, sig_all_color, sig_all_bw}) == 3
 
+
+def test_sync_edit_mode_regions_mask_ocr_crop_images_and_reset_when_page_changes(
+    load_sync_module,
+    tmp_path: Path,
+) -> None:
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+
+    module = load_sync_module()
+
+    note_file = tmp_path / "Lecture.note"
+    note_file.write_bytes(b"note-v1")
+
+    pdf_file = tmp_path / "Lecture.pdf"
+    doc = fitz.open()
+    try:
+        # Page 1: top drawing region, middle normal text, bottom ignored region
+        p1 = doc.new_page(width=400, height=600)
+        p1.draw_rect(fitz.Rect(40, 40, 200, 140), color=(0.1, 0.2, 0.8), fill=(0.1, 0.2, 0.8))
+        p1.insert_text((40, 280), "Keep this normal OCR line", fontsize=14, color=(0, 0, 0))
+        p1.draw_rect(fitz.Rect(40, 420, 300, 540), color=(0.8, 0.1, 0.1), fill=(0.8, 0.1, 0.1))
+
+        # Page 2: untouched page
+        p2 = doc.new_page(width=400, height=600)
+        p2.insert_text((40, 120), "Page 2 content", fontsize=14, color=(0, 0, 0))
+        doc.save(pdf_file)
+    finally:
+        doc.close()
+
+    base_hashes = module.render_pdf_page_hashes(pdf_file)
+    assert len(base_hashes) == 2
+
+    # Save manual Sync Edit Mode regions for Page 1 with its current page_hash
+    regions_payload = {
+        "schema_version": 1,
+        "note_path": str(note_file.resolve()),
+        "updated_at": "2026-11-24T18:30:00Z",
+        "pages": [
+            {
+                "page_number": 1,
+                "page_hash": base_hashes[0],
+                "regions": [
+                    {
+                        "id": "img-1",
+                        "kind": "image",
+                        "box_2d": [50, 80, 250, 520],
+                    },
+                    {
+                        "id": "ign-1",
+                        "kind": "ignore",
+                        "box_2d": [680, 80, 920, 780],
+                    },
+                ],
+            }
+        ],
+    }
+    module.save_edit_regions(note_file, regions_payload)
+
+    # 1. Valid regions are loaded while page 1 hash matches
+    valid_by_page = module.resolve_valid_edit_regions_by_page(note_file, base_hashes)
+    assert 1 in valid_by_page
+    assert len(valid_by_page[1]) == 2
+
+    # 2. Masking whites out both the image region and the ignore region
+    with fitz.open(pdf_file) as opened:
+        pix = opened[0].get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72), alpha=False)
+        raw_png = pix.tobytes("png")
+
+    masked_png = module.mask_page_image_bytes_for_ocr(raw_png, valid_by_page[1])
+    import io
+    with Image.open(io.BytesIO(masked_png)) as masked_img:
+        w, h = masked_img.size
+        # Sample inside top image region (x=20%, y=15%) -> whited out
+        assert masked_img.getpixel((int(w * 0.20), int(h * 0.15))) == (255, 255, 255)
+        # Sample inside bottom ignore region (x=20%, y=80%) -> whited out
+        assert masked_img.getpixel((int(w * 0.20), int(h * 0.80))) == (255, 255, 255)
+
+    # 3. Cropping manual image regions saves only the `image` region (not `ignore`)
+    extracted_dir = tmp_path / "extracted_visuals"
+    embeds, filenames = module.extract_manual_image_regions_for_page(
+        raw_png,
+        valid_by_page[1],
+        1,
+        extracted_dir,
+        "Attachments/Lecture",
+    )
+    assert filenames == ["page-001-manual-001.jpeg"]
+    assert embeds == ["![[Attachments/Lecture/extracted_visuals/page-001-manual-001.jpeg]]"]
+    assert (extracted_dir / "page-001-manual-001.jpeg").is_file()
+
+    # 4. If Page 1 is modified on Supernote, its hash changes and old regions are automatically dropped
+    modified_hashes = ["different_page_1_hash", base_hashes[1]]
+    after_page_change = module.resolve_valid_edit_regions_by_page(note_file, modified_hashes)
+    assert 1 not in after_page_change
+
+

@@ -144,6 +144,19 @@ struct MenuSetupStatusView: View {
                                         }
                                     }
                                     .disabled(runner.isSyncing)
+
+                                    Button("   🖼️ Sync Edit Mode: \(file.relativeLabel)…") {
+                                        let currentModel = SettingsViewModel()
+                                        if currentModel.setupReady {
+                                            SyncEditWindowController.shared.open(
+                                                noteFilePath: file.path,
+                                                folderName: folderName
+                                            )
+                                        } else {
+                                            SettingsWindowController.shared.showSetup()
+                                        }
+                                    }
+                                    .disabled(runner.isSyncing)
                                 }
 
                                 if !pendingFiles.isEmpty && !syncedFiles.isEmpty {
@@ -159,6 +172,19 @@ struct MenuSetupStatusView: View {
                                                 model: currentModel,
                                                 folderName: folderName,
                                                 noteFilePath: file.path
+                                            )
+                                        } else {
+                                            SettingsWindowController.shared.showSetup()
+                                        }
+                                    }
+                                    .disabled(runner.isSyncing)
+
+                                    Button("   🖼️ Sync Edit Mode: \(file.relativeLabel)…") {
+                                        let currentModel = SettingsViewModel()
+                                        if currentModel.setupReady {
+                                            SyncEditWindowController.shared.open(
+                                                noteFilePath: file.path,
+                                                folderName: folderName
                                             )
                                         } else {
                                             SettingsWindowController.shared.showSetup()
@@ -809,6 +835,45 @@ final class CommandRunner: ObservableObject {
                 showWindow(title: title, text: result.displayText)
             }
         }
+    }
+
+    func prepareSyncEditPreview(
+        noteFilePath: String,
+        folderName: String? = nil
+    ) async throws -> SyncEditPreviewPayload {
+        var arguments = ["--prepare-edit-preview", "--file", noteFilePath]
+        if let folderName, !folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            arguments.append(contentsOf: ["--folder", folderName])
+        }
+
+        let result = await CommandRunner.runCommand(
+            executablePath: cliPath,
+            arguments: arguments
+        )
+        guard result.succeeded else {
+            throw NSError(
+                domain: "SupsidianSyncEdit",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: result.displayText]
+            )
+        }
+
+        let prefix = "SUPSIDIAN_EDIT_PREVIEW:"
+        for line in result.displayText.components(separatedBy: .newlines).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(prefix) {
+                let jsonString = String(trimmed.dropFirst(prefix.count))
+                if let data = jsonString.data(using: .utf8) {
+                    return try JSONDecoder().decode(SyncEditPreviewPayload.self, from: data)
+                }
+            }
+        }
+
+        throw NSError(
+            domain: "SupsidianSyncEdit",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Could not parse Sync Edit preview output:\n\(result.displayText)"]
+        )
     }
 
     @discardableResult
@@ -1593,5 +1658,682 @@ final class OutputWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         onClose?()
+    }
+}
+
+// MARK: - Sync Edit Mode (Manual Image & Ignore Regions)
+
+enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
+    case image = "image"
+    case ignore = "ignore"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .image:
+            return "🖼️ Image Region (Insert as Image)"
+        case .ignore:
+            return "🚫 Exclude from OCR (Ignore)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .image:
+            return "Image"
+        case .ignore:
+            return "Ignore OCR"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .image:
+            return .blue
+        case .ignore:
+            return .red
+        }
+    }
+}
+
+struct SyncEditRegionItem: Codable, Identifiable, Equatable {
+    var id: String
+    var kind: SyncEditRegionKind
+    /// Normalized 0...1000 coordinates: [ymin, xmin, ymax, xmax]
+    var box_2d: [Int]
+
+    init(
+        id: String = UUID().uuidString,
+        kind: SyncEditRegionKind,
+        box_2d: [Int]
+    ) {
+        self.id = id
+        self.kind = kind
+        self.box_2d = box_2d
+    }
+
+    var ymin: CGFloat { CGFloat(box_2d.count == 4 ? box_2d[0] : 0) }
+    var xmin: CGFloat { CGFloat(box_2d.count == 4 ? box_2d[1] : 0) }
+    var ymax: CGFloat { CGFloat(box_2d.count == 4 ? box_2d[2] : 0) }
+    var xmax: CGFloat { CGFloat(box_2d.count == 4 ? box_2d[3] : 0) }
+}
+
+struct SyncEditPreviewPage: Codable, Identifiable, Equatable {
+    let page_number: Int
+    let page_hash: String
+    let image_path: String
+    let width: Int
+    let height: Int
+    var regions: [SyncEditRegionItem]
+
+    var id: Int { page_number }
+}
+
+struct SyncEditPreviewPayload: Codable {
+    let note_path: String
+    let note_name: String
+    let folder_name: String
+    let edit_regions_path: String
+    var pages: [SyncEditPreviewPage]
+}
+
+private struct SyncEditSavedPageRecord: Codable {
+    let page_number: Int
+    let page_hash: String
+    let regions: [SyncEditRegionItem]
+}
+
+private struct SyncEditSavedFileRecord: Codable {
+    let schema_version: Int
+    let note_path: String
+    let updated_at: String
+    let pages: [SyncEditSavedPageRecord]
+}
+
+@MainActor
+final class SyncEditViewModel: ObservableObject {
+    @Published var isLoading = false
+    @Published var errorMessage = ""
+    @Published var statusMessage = ""
+    @Published var notePath = ""
+    @Published var noteName = ""
+    @Published var folderName = ""
+    @Published var editRegionsPath = ""
+    @Published var pages: [SyncEditPreviewPage] = []
+    @Published var selectedPageNumber: Int = 1
+    @Published var activeTool: SyncEditRegionKind = .image
+
+    var currentPageIndex: Int? {
+        pages.firstIndex(where: { $0.page_number == selectedPageNumber })
+    }
+
+    var currentPage: SyncEditPreviewPage? {
+        guard let idx = currentPageIndex else { return pages.first }
+        return pages[idx]
+    }
+
+    func load(noteFilePath: String, folderName: String?) {
+        isLoading = true
+        errorMessage = ""
+        statusMessage = "Rendering preview pages…"
+        self.notePath = noteFilePath
+        self.folderName = folderName ?? ""
+        self.noteName = URL(fileURLWithPath: noteFilePath).lastPathComponent
+
+        Task {
+            do {
+                let payload = try await CommandRunner.shared.prepareSyncEditPreview(
+                    noteFilePath: noteFilePath,
+                    folderName: folderName
+                )
+                self.notePath = payload.note_path
+                self.noteName = payload.note_name
+                if !payload.folder_name.isEmpty {
+                    self.folderName = payload.folder_name
+                }
+                self.editRegionsPath = payload.edit_regions_path
+                self.pages = payload.pages
+                self.selectedPageNumber = payload.pages.first?.page_number ?? 1
+                self.isLoading = false
+                let totalRegions = payload.pages.reduce(0) { $0 + $1.regions.count }
+                if totalRegions > 0 {
+                    self.statusMessage = "Loaded \(payload.pages.count) page(s) with \(totalRegions) saved region(s)."
+                } else {
+                    self.statusMessage = "Drag rectangles on the page to mark Image regions or Exclude from OCR regions."
+                }
+            } catch {
+                self.isLoading = false
+                self.errorMessage = error.localizedDescription
+                self.statusMessage = ""
+            }
+        }
+    }
+
+    func addRegion(onPage pageNumber: Int, box2D: [Int]) {
+        guard let idx = pages.firstIndex(where: { $0.page_number == pageNumber }) else {
+            return
+        }
+        let item = SyncEditRegionItem(kind: activeTool, box_2d: box2D)
+        pages[idx].regions.append(item)
+        statusMessage = "Added \(activeTool.shortLabel) region on Page \(pageNumber)."
+    }
+
+    func removeRegion(onPage pageNumber: Int, regionID: String) {
+        guard let idx = pages.firstIndex(where: { $0.page_number == pageNumber }) else {
+            return
+        }
+        pages[idx].regions.removeAll { $0.id == regionID }
+        statusMessage = "Removed region."
+    }
+
+    func clearCurrentPageRegions() {
+        guard let idx = currentPageIndex else { return }
+        let pageNum = pages[idx].page_number
+        pages[idx].regions.removeAll()
+        statusMessage = "Cleared all regions on Page \(pageNum)."
+    }
+
+    @discardableResult
+    func saveRegionsToDisk() -> Bool {
+        guard !editRegionsPath.isEmpty else {
+            errorMessage = "Edit regions path is missing."
+            return false
+        }
+
+        let formatter = ISO8601DateFormatter()
+        let savedPages = pages.map {
+            SyncEditSavedPageRecord(
+                page_number: $0.page_number,
+                page_hash: $0.page_hash,
+                regions: $0.regions
+            )
+        }
+        let record = SyncEditSavedFileRecord(
+            schema_version: 1,
+            note_path: notePath,
+            updated_at: formatter.string(from: Date()),
+            pages: savedPages
+        )
+
+        do {
+            let fileURL = URL(fileURLWithPath: editRegionsPath)
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(record)
+            try data.write(to: fileURL, options: [.atomic])
+            let total = pages.reduce(0) { $0 + $1.regions.count }
+            statusMessage = "✅ Saved \(total) region(s). Unchanged pages will keep these regions on future updates."
+            return true
+        } catch {
+            errorMessage = "Could not save regions: \(error.localizedDescription)"
+            return false
+        }
+    }
+}
+
+struct SyncEditPageCanvasView: View {
+    let page: SyncEditPreviewPage
+    let activeTool: SyncEditRegionKind
+    let onAddRegion: ([Int]) -> Void
+    let onRemoveRegion: (String) -> Void
+
+    @State private var dragStart: CGPoint?
+    @State private var dragCurrent: CGPoint?
+
+    var body: some View {
+        GeometryReader { geo in
+            if let nsImage = NSImage(contentsOfFile: page.image_path) {
+                let imageSize = CGSize(
+                    width: max(1, CGFloat(page.width)),
+                    height: max(1, CGFloat(page.height))
+                )
+                let fitRect = Self.aspectFitRect(imageSize: imageSize, in: geo.size)
+
+                ZStack(alignment: .topLeading) {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: fitRect.width, height: fitRect.height)
+                        .background(Color.white)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
+                        )
+                        .position(x: fitRect.midX, y: fitRect.midY)
+
+                    // Saved regions overlay
+                    ForEach(Array(page.regions.enumerated()), id: \.element.id) { index, region in
+                        let rect = Self.denormalizeBox(region.box_2d, in: fitRect)
+                        ZStack(alignment: .topLeading) {
+                            Rectangle()
+                                .fill(region.kind.color.opacity(0.18))
+                                .overlay(
+                                    Rectangle()
+                                        .stroke(region.kind.color, lineWidth: 2)
+                                )
+
+                            HStack(spacing: 4) {
+                                Text("#\(index + 1) \(region.kind.shortLabel)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.white)
+
+                                Button {
+                                    onRemoveRegion(region.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.white)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove this region")
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(region.kind.color.opacity(0.92))
+                            .cornerRadius(4)
+                            .offset(x: 4, y: 4)
+                        }
+                        .frame(width: max(12, rect.width), height: max(12, rect.height))
+                        .position(x: rect.midX, y: rect.midY)
+                    }
+
+                    // Active drag rubberband
+                    if let start = dragStart, let current = dragCurrent {
+                        let clampedStart = Self.clampPoint(start, to: fitRect)
+                        let clampedCurrent = Self.clampPoint(current, to: fitRect)
+                        let activeRect = CGRect(
+                            x: min(clampedStart.x, clampedCurrent.x),
+                            y: min(clampedStart.y, clampedCurrent.y),
+                            width: abs(clampedCurrent.x - clampedStart.x),
+                            height: abs(clampedCurrent.y - clampedStart.y)
+                        )
+                        Rectangle()
+                            .fill(activeTool.color.opacity(0.22))
+                            .overlay(
+                                Rectangle()
+                                    .stroke(
+                                        activeTool.color,
+                                        style: StrokeStyle(lineWidth: 2, dash: [5, 3])
+                                    )
+                            )
+                            .frame(width: activeRect.width, height: activeRect.height)
+                            .position(x: activeRect.midX, y: activeRect.midY)
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { value in
+                            if dragStart == nil {
+                                dragStart = value.startLocation
+                            }
+                            dragCurrent = value.location
+                        }
+                        .onEnded { value in
+                            defer {
+                                dragStart = nil
+                                dragCurrent = nil
+                            }
+                            guard fitRect.width > 10, fitRect.height > 10 else { return }
+                            let start = Self.clampPoint(value.startLocation, to: fitRect)
+                            let end = Self.clampPoint(value.location, to: fitRect)
+                            let minX = min(start.x, end.x)
+                            let maxX = max(start.x, end.x)
+                            let minY = min(start.y, end.y)
+                            let maxY = max(start.y, end.y)
+                            guard (maxX - minX) >= 12, (maxY - minY) >= 12 else { return }
+
+                            let xmin = Int(((minX - fitRect.minX) / fitRect.width * 1000.0).rounded())
+                            let xmax = Int(((maxX - fitRect.minX) / fitRect.width * 1000.0).rounded())
+                            let ymin = Int(((minY - fitRect.minY) / fitRect.height * 1000.0).rounded())
+                            let ymax = Int(((maxY - fitRect.minY) / fitRect.height * 1000.0).rounded())
+                            let clampedBox = [
+                                max(0, min(1000, ymin)),
+                                max(0, min(1000, xmin)),
+                                max(0, min(1000, ymax)),
+                                max(0, min(1000, xmax))
+                            ]
+                            if clampedBox[0] < clampedBox[2] && clampedBox[1] < clampedBox[3] {
+                                onAddRegion(clampedBox)
+                            }
+                        }
+                )
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.largeTitle)
+                        .foregroundColor(.orange)
+                    Text("Could not load preview image at \(page.image_path)")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private static func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+        let padding: CGFloat = 16
+        let availWidth = max(1, containerSize.width - padding * 2)
+        let availHeight = max(1, containerSize.height - padding * 2)
+        let scale = min(availWidth / imageSize.width, availHeight / imageSize.height)
+        let fittedWidth = imageSize.width * scale
+        let fittedHeight = imageSize.height * scale
+        let originX = (containerSize.width - fittedWidth) / 2.0
+        let originY = (containerSize.height - fittedHeight) / 2.0
+        return CGRect(x: originX, y: originY, width: fittedWidth, height: fittedHeight)
+    }
+
+    private static func clampPoint(_ point: CGPoint, to rect: CGRect) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, rect.minX), rect.maxX),
+            y: min(max(point.y, rect.minY), rect.maxY)
+        )
+    }
+
+    private static func denormalizeBox(_ box: [Int], in fitRect: CGRect) -> CGRect {
+        guard box.count == 4 else { return .zero }
+        let ymin = CGFloat(box[0]) / 1000.0
+        let xmin = CGFloat(box[1]) / 1000.0
+        let ymax = CGFloat(box[2]) / 1000.0
+        let xmax = CGFloat(box[3]) / 1000.0
+        return CGRect(
+            x: fitRect.minX + xmin * fitRect.width,
+            y: fitRect.minY + ymin * fitRect.height,
+            width: (xmax - xmin) * fitRect.width,
+            height: (ymax - ymin) * fitRect.height
+        )
+    }
+}
+
+struct SyncEditWindowView: View {
+    @ObservedObject var viewModel: SyncEditViewModel
+    let onClose: () -> Void
+    let onSaveAndSync: (String, String?) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top Toolbar
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sync Edit Mode — \(viewModel.noteName)")
+                        .font(.headline)
+                    Text("Draw rectangles for images (inserted as pictures) or areas to exclude from OCR. Everything else is processed with normal OCR.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer()
+
+                Picker("Draw Mode", selection: $viewModel.activeTool) {
+                    ForEach(SyncEditRegionKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 420)
+
+                Button("Clear Page") {
+                    viewModel.clearCurrentPageRegions()
+                }
+                .disabled(viewModel.currentPage?.regions.isEmpty ?? true)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            if viewModel.isLoading {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(viewModel.statusMessage.isEmpty ? "Preparing preview…" : viewModel.statusMessage)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !viewModel.errorMessage.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .font(.largeTitle)
+                        .foregroundColor(.red)
+                    Text("Failed to open Sync Edit Mode")
+                        .font(.headline)
+                    ScrollView {
+                        Text(viewModel.errorMessage)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding()
+                    }
+                    .frame(maxHeight: 240)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HSplitView {
+                    // Left sidebar: Pages & Regions list
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Pages (\(viewModel.pages.count))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
+                            .padding(.bottom, 6)
+
+                        List(viewModel.pages, selection: $viewModel.selectedPageNumber) { page in
+                            HStack {
+                                Text("Page \(page.page_number)")
+                                    .fontWeight(page.page_number == viewModel.selectedPageNumber ? .semibold : .regular)
+                                Spacer()
+                                if !page.regions.isEmpty {
+                                    Text("\(page.regions.count)")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.18))
+                                        .foregroundColor(.accentColor)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            .tag(page.page_number)
+                        }
+                        .listStyle(.sidebar)
+                        .frame(minHeight: 180)
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Regions on Page \(viewModel.selectedPageNumber)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+
+                            if let currentPage = viewModel.currentPage, !currentPage.regions.isEmpty {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ForEach(Array(currentPage.regions.enumerated()), id: \.element.id) { idx, region in
+                                            HStack(spacing: 6) {
+                                                Circle()
+                                                    .fill(region.kind.color)
+                                                    .frame(width: 8, height: 8)
+                                                Text("#\(idx + 1) \(region.kind.shortLabel)")
+                                                    .font(.caption)
+                                                Spacer()
+                                                Button {
+                                                    viewModel.removeRegion(
+                                                        onPage: currentPage.page_number,
+                                                        regionID: region.id
+                                                    )
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 5)
+                                            .background(Color.secondary.opacity(0.08))
+                                            .cornerRadius(6)
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text("No regions on this page.\nFull page will be sent to OCR.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(12)
+                        .frame(height: 210)
+                    }
+                    .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
+
+                    // Main page canvas
+                    if let currentPage = viewModel.currentPage {
+                        SyncEditPageCanvasView(
+                            page: currentPage,
+                            activeTool: viewModel.activeTool,
+                            onAddRegion: { box in
+                                viewModel.addRegion(onPage: currentPage.page_number, box2D: box)
+                            },
+                            onRemoveRegion: { regionID in
+                                viewModel.removeRegion(onPage: currentPage.page_number, regionID: regionID)
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .underPageBackgroundColor))
+                    } else {
+                        Text("No pages available")
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+
+            Divider()
+
+            // Bottom Action Bar
+            HStack(spacing: 12) {
+                if let currentPage = viewModel.currentPage {
+                    Button {
+                        if let idx = viewModel.currentPageIndex, idx > 0 {
+                            viewModel.selectedPageNumber = viewModel.pages[idx - 1].page_number
+                        }
+                    } label: {
+                        Label("Previous Page", systemImage: "chevron.left")
+                    }
+                    .disabled((viewModel.currentPageIndex ?? 0) <= 0)
+
+                    Text("Page \(currentPage.page_number) of \(viewModel.pages.count)")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+
+                    Button {
+                        if let idx = viewModel.currentPageIndex, idx + 1 < viewModel.pages.count {
+                            viewModel.selectedPageNumber = viewModel.pages[idx + 1].page_number
+                        }
+                    } label: {
+                        Label("Next Page", systemImage: "chevron.right")
+                    }
+                    .disabled((viewModel.currentPageIndex ?? 0) + 1 >= viewModel.pages.count)
+                }
+
+                Spacer()
+
+                if !viewModel.statusMessage.isEmpty {
+                    Text(viewModel.statusMessage)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Button("Cancel") {
+                    onClose()
+                }
+
+                Button("Save Only") {
+                    viewModel.saveRegionsToDisk()
+                }
+                .disabled(viewModel.isLoading || viewModel.pages.isEmpty)
+
+                Button("Save & Sync File Now") {
+                    if viewModel.saveRegionsToDisk() {
+                        let targetPath = viewModel.notePath
+                        let targetFolder = viewModel.folderName.isEmpty ? nil : viewModel.folderName
+                        onClose()
+                        onSaveAndSync(targetPath, targetFolder)
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isLoading || viewModel.pages.isEmpty)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(Color(nsColor: .controlBackgroundColor))
+        }
+        .frame(minWidth: 960, minHeight: 680)
+    }
+}
+
+@MainActor
+final class SyncEditWindowController: NSWindowController, NSWindowDelegate {
+    static let shared = SyncEditWindowController()
+
+    private let viewModel = SyncEditViewModel()
+
+    private init() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1040, height: 760),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Sync Edit Mode"
+        window.minSize = NSSize(width: 900, height: 640)
+        window.tabbingMode = .disallowed
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        super.init(window: window)
+        window.delegate = self
+
+        let rootView = SyncEditWindowView(
+            viewModel: viewModel,
+            onClose: { [weak self] in
+                self?.window?.close()
+            },
+            onSaveAndSync: { notePath, folderName in
+                let currentModel = SettingsViewModel()
+                if currentModel.setupReady {
+                    CommandRunner.shared.runSyncNow(
+                        model: currentModel,
+                        folderName: folderName,
+                        noteFilePath: notePath
+                    )
+                } else {
+                    SettingsWindowController.shared.showSetup()
+                }
+            }
+        )
+        window.contentView = NSHostingView(rootView: rootView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func open(noteFilePath: String, folderName: String?) {
+        let fileName = URL(fileURLWithPath: noteFilePath).lastPathComponent
+        window?.title = "Sync Edit Mode — \(fileName)"
+        viewModel.load(noteFilePath: noteFilePath, folderName: folderName)
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 }

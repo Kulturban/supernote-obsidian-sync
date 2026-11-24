@@ -1202,6 +1202,298 @@ def render_pdf_page_hashes(pdf_file: Path) -> list[str]:
 
 
 # ------------------------------------------------------------
+# SYNC EDIT MODE — MANUAL IMAGE & IGNORE REGIONS
+# ------------------------------------------------------------
+
+def edit_regions_path(note_file: Path) -> Path:
+    return PAGE_CACHE_DIR / note_page_cache_id(note_file) / "edit_regions.json"
+
+
+def load_edit_regions(note_file: Path) -> dict | None:
+    path = edit_regions_path(note_file)
+    if not path.exists():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def save_edit_regions(note_file: Path, data: dict) -> None:
+    path = edit_regions_path(note_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def normalize_edit_regions_list(raw_regions: object) -> list[dict]:
+    if not isinstance(raw_regions, list):
+        return []
+    normalized: list[dict] = []
+    for index, entry in enumerate(raw_regions, start=1):
+        if not isinstance(entry, dict):
+            continue
+        kind = str(entry.get("kind", "")).strip().lower()
+        if kind not in {"image", "ignore"}:
+            continue
+        box = normalize_visual_box_2d(entry.get("box_2d"))
+        if box is None:
+            continue
+        region_id = str(entry.get("id", "")).strip() or f"{kind}-{index}"
+        normalized.append(
+            {
+                "id": region_id,
+                "kind": kind,
+                "box_2d": [int(round(v)) for v in box],
+            }
+        )
+    return normalized
+
+
+def resolve_valid_edit_regions_by_page(
+    note_file: Path | None,
+    current_page_hashes: list[str],
+) -> dict[int, list[dict]]:
+    """
+    Return manual Sync Edit Mode regions `{page_number: [region_dict, ...]}` for
+    each page whose stored `page_hash` still matches `current_page_hashes`.
+    If a page with saved regions was modified on the Supernote, its old regions
+    are automatically ignored.
+    """
+    if note_file is None:
+        return {}
+    data = load_edit_regions(note_file)
+    if not data:
+        return {}
+    raw_pages = data.get("pages")
+    if not isinstance(raw_pages, list):
+        return {}
+
+    valid_by_page: dict[int, list[dict]] = {}
+    for page_entry in raw_pages:
+        if not isinstance(page_entry, dict):
+            continue
+        try:
+            page_number = int(page_entry.get("page_number", 0))
+        except (TypeError, ValueError):
+            continue
+        if page_number < 1 or page_number > len(current_page_hashes):
+            continue
+        stored_hash = page_entry.get("page_hash")
+        current_hash = current_page_hashes[page_number - 1]
+        if isinstance(stored_hash, str) and stored_hash and stored_hash != current_hash:
+            log(
+                f"Sync Edit Mode: page {page_number} changed since regions were saved; "
+                "resetting manual regions for this page."
+            )
+            continue
+        regions = normalize_edit_regions_list(page_entry.get("regions"))
+        if regions:
+            valid_by_page[page_number] = regions
+    return valid_by_page
+
+
+def effective_page_hashes_with_edit_regions(
+    base_page_hashes: list[str],
+    note_file: Path | None,
+) -> tuple[list[str], dict[int, list[dict]]]:
+    """
+    Combine each page's visual hash with its active Sync Edit Mode regions so
+    saving or updating regions in Sync Edit Mode invalidates only that page's cache.
+    """
+    regions_by_page = resolve_valid_edit_regions_by_page(note_file, base_page_hashes)
+    if not regions_by_page:
+        return list(base_page_hashes), {}
+
+    effective_hashes: list[str] = []
+    for page_number, base_hash in enumerate(base_page_hashes, start=1):
+        regions = regions_by_page.get(page_number)
+        if not regions:
+            effective_hashes.append(base_hash)
+        else:
+            canonical = json.dumps(
+                [{"kind": r["kind"], "box_2d": r["box_2d"]} for r in regions],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            combined = hashlib.sha256(f"{base_hash}|edit_regions:{canonical}".encode("utf-8")).hexdigest()
+            effective_hashes.append(combined)
+    return effective_hashes, regions_by_page
+
+
+def mask_page_image_bytes_for_ocr(
+    page_image_bytes: bytes,
+    regions: list[dict],
+) -> bytes:
+    """
+    White out all manual `image` and `ignore` rectangles on `page_image_bytes`
+    so the OCR model only sees and transcribes the remaining unselected area.
+    """
+    if not regions:
+        return page_image_bytes
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return page_image_bytes
+
+    with Image.open(io.BytesIO(page_image_bytes)) as raw_image:
+        masked = raw_image.convert("RGB")
+        width, height = masked.size
+        if width <= 0 or height <= 0:
+            return page_image_bytes
+        draw = ImageDraw.Draw(masked)
+        for region in regions:
+            box = normalize_visual_box_2d(region.get("box_2d"))
+            if box is None:
+                continue
+            ymin, xmin, ymax, xmax = box
+            left = max(0, int(math.floor((xmin / 1000.0) * width)))
+            top = max(0, int(math.floor((ymin / 1000.0) * height)))
+            right = min(width, int(math.ceil((xmax / 1000.0) * width)))
+            bottom = min(height, int(math.ceil((ymax / 1000.0) * height)))
+            if right > left and bottom > top:
+                draw.rectangle([left, top, right, bottom], fill=(255, 255, 255))
+        buf = io.BytesIO()
+        masked.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def extract_manual_image_regions_for_page(
+    page_image_bytes: bytes,
+    regions: list[dict],
+    page_number: int,
+    extracted_visual_dir: Path,
+    obsidian_image_folder: str,
+) -> tuple[list[str], list[str]]:
+    """
+    Crop all manual `image` regions from `page_image_bytes` (in top-to-bottom order),
+    save them to `extracted_visual_dir`, and return `(markdown_embeds, saved_filenames)`.
+    """
+    image_regions = [r for r in regions if r.get("kind") == "image"]
+    if not image_regions:
+        return [], []
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return [], []
+
+    image_regions.sort(
+        key=lambda r: (
+            r["box_2d"][0] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+            r["box_2d"][1] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+        )
+    )
+
+    extracted_visual_dir.mkdir(parents=True, exist_ok=True)
+    embeds: list[str] = []
+    saved_filenames: list[str] = []
+    visual_index = 0
+
+    with Image.open(io.BytesIO(page_image_bytes)) as raw_image:
+        page_image = raw_image.convert("RGB")
+        for region in image_regions:
+            candidate_index = visual_index + 1
+            filename = f"page-{page_number:03d}-manual-{candidate_index:03d}.jpeg"
+            destination_path = extracted_visual_dir / filename
+            saved = crop_and_save_visual_box(
+                page_image,
+                region.get("box_2d"),
+                destination_path,
+                padding_ratio=0.01,
+                trim_margin_px=4,
+            )
+            if not saved:
+                continue
+            visual_index = candidate_index
+            saved_filenames.append(filename)
+            if obsidian_image_folder:
+                embeds.append(f"![[{obsidian_image_folder}/extracted_visuals/{filename}]]")
+            else:
+                embeds.append(f"![[{filename}]]")
+
+    return embeds, saved_filenames
+
+
+def prepare_edit_preview_payload(
+    note_file_filter: str,
+    folder_name: str | None = None,
+) -> dict:
+    """
+    Convert the target `.note` / annotated `.pdf` into a temporary PDF, render each
+    page to PNG at `PAGE_HASH_DPI`, compute `page_hash`, and return a JSON payload
+    for the macOS Sync Edit Mode window including any still-valid saved regions.
+    """
+    notebooks = select_notebooks(folder_name)
+    target_note: Path | None = None
+    target_notebook: dict | None = None
+
+    for notebook in notebooks:
+        use_notebook(notebook)
+        if not SOURCE_DIR.exists():
+            continue
+        matches = select_note_files_in_source(SOURCE_DIR, note_file_filter)
+        if matches:
+            target_note = matches[0]
+            target_notebook = notebook
+            break
+
+    if target_note is None:
+        candidate = Path(note_file_filter).expanduser()
+        if candidate.exists():
+            target_note = candidate.resolve()
+
+    if target_note is None:
+        raise RuntimeError(f"Note file not found for Sync Edit Mode: {note_file_filter}")
+
+    try:
+        import fitz  # PyMuPDF
+    except ImportError as exc:
+        raise RuntimeError("Sync Edit Mode requires PyMuPDF.") from exc
+
+    cache_dir = PAGE_CACHE_DIR / note_page_cache_id(target_note)
+    preview_dir = cache_dir / "edit_preview"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    preview_pdf = preview_dir / "preview.pdf"
+
+    convert_note_to_pdf(target_note, preview_pdf)
+    base_hashes = render_pdf_page_hashes(preview_pdf)
+    valid_regions = resolve_valid_edit_regions_by_page(target_note, base_hashes)
+
+    render_scale = PAGE_HASH_DPI / 72.0
+    pages_payload: list[dict] = []
+    doc = fitz.open(preview_pdf)
+    try:
+        for page_number, page in enumerate(doc, start=1):
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(render_scale, render_scale),
+                alpha=PAGE_HASH_ALPHA,
+            )
+            image_path = preview_dir / f"page-{page_number:03d}.png"
+            pixmap.save(image_path)
+            pages_payload.append(
+                {
+                    "page_number": page_number,
+                    "page_hash": base_hashes[page_number - 1],
+                    "image_path": str(image_path),
+                    "width": pixmap.width,
+                    "height": pixmap.height,
+                    "regions": valid_regions.get(page_number, []),
+                }
+            )
+    finally:
+        doc.close()
+
+    return {
+        "note_path": str(target_note.expanduser().resolve()),
+        "note_name": safe_name(target_note) if target_notebook else target_note.stem,
+        "folder_name": str(target_notebook.get("name", "")) if target_notebook else (folder_name or ""),
+        "edit_regions_path": str(edit_regions_path(target_note)),
+        "pages": pages_payload,
+    }
+
+
+# ------------------------------------------------------------
 # MISTRAL OCR
 # ------------------------------------------------------------
 
@@ -1458,7 +1750,11 @@ def unload_local_ollama_model_via_api(model_name: str | None = None) -> bool:
         return False
 
 
-def ollama_ocr_selected_pdf_pages(pdf_file: Path, page_numbers: list[int]) -> dict[int, str]:
+def ollama_ocr_selected_pdf_pages(
+    pdf_file: Path,
+    page_numbers: list[int],
+    edit_regions_by_page: dict[int, list[dict]] | None = None,
+) -> dict[int, str]:
     if not page_numbers:
         return {}
 
@@ -1512,7 +1808,15 @@ def ollama_ocr_selected_pdf_pages(pdf_file: Path, page_numbers: list[int]) -> di
                 pixmap = render_ollama_page_pixmap(page, dpi=200)
                 pixmap.save(page_path)
 
-                encoded_image = base64.b64encode(page_path.read_bytes()).decode("ascii")
+                raw_page_bytes = page_path.read_bytes()
+                page_regions = (edit_regions_by_page or {}).get(page_number, [])
+                if page_regions:
+                    raw_page_bytes = mask_page_image_bytes_for_ocr(raw_page_bytes, page_regions)
+                    if is_page_blank_locally(raw_page_bytes):
+                        page_transcriptions[page_number] = ""
+                        continue
+
+                encoded_image = base64.b64encode(raw_page_bytes).decode("ascii")
                 use_qwen_chat = is_qwen3_vl_model(LOCAL_OLLAMA_MODEL)
                 ollama_options: dict[str, object] = {
                     "num_ctx": LOCAL_OLLAMA_NUM_CTX,
@@ -1795,6 +2099,69 @@ def unload_local_ollama_model_after_note() -> None:
         )
 
 
+def apply_manual_edit_images_for_changed_pages(
+    pdf_file: Path,
+    page_numbers: list[int],
+    edit_regions_by_page: dict[int, list[dict]],
+    page_transcriptions: list[str],
+    extracted_visual_dir: Path,
+    obsidian_image_folder: str,
+) -> int:
+    """
+    Crop and embed manual `image` regions defined in Sync Edit Mode for any
+    changed pages that have manual regions.
+    """
+    if not page_numbers or not edit_regions_by_page:
+        return 0
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return 0
+
+    render_scale = PAGE_HASH_DPI / 72.0
+    total_manual_images = 0
+    try:
+        doc = fitz.open(pdf_file)
+    except Exception:
+        return 0
+
+    try:
+        for page_number in sorted(set(page_numbers)):
+            if page_number < 1 or page_number > len(doc) or page_number > len(page_transcriptions):
+                continue
+            regions = edit_regions_by_page.get(page_number, [])
+            if not regions:
+                continue
+            remove_stale_page_visual_files(
+                extracted_visual_dir,
+                page_number,
+                page_transcriptions,
+            )
+            page = doc[page_number - 1]
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(render_scale, render_scale),
+                alpha=PAGE_HASH_ALPHA,
+            )
+            page_bytes = pixmap.tobytes("png")
+            embeds, _ = extract_manual_image_regions_for_page(
+                page_bytes,
+                regions,
+                page_number,
+                extracted_visual_dir,
+                obsidian_image_folder,
+            )
+            if embeds:
+                total_manual_images += len(embeds)
+                page_transcriptions[page_number - 1] = append_extracted_visuals(
+                    page_transcriptions[page_number - 1],
+                    embeds,
+                )
+    finally:
+        doc.close()
+
+    return total_manual_images
+
+
 def incremental_ollama_page_transcriptions(
     pdf_file: Path,
     note_file: Path,
@@ -1802,7 +2169,11 @@ def incremental_ollama_page_transcriptions(
     fingerprint: str,
     existing_md_pages: dict[int, str] | None = None,
 ) -> tuple[list[str], dict]:
-    current_page_hashes = render_pdf_page_hashes(pdf_file)
+    base_page_hashes = render_pdf_page_hashes(pdf_file)
+    current_page_hashes, edit_regions_by_page = effective_page_hashes_with_edit_regions(
+        base_page_hashes,
+        note_file,
+    )
     cache = load_page_cache(note_file) or {}
     cached_pages = cache.get("pages", [])
     if not isinstance(cached_pages, list):
@@ -1853,12 +2224,19 @@ def incremental_ollama_page_transcriptions(
         fingerprint,
         cached_fingerprint=effective_cached_fingerprint,
     )
+    reconciliation["edit_regions_by_page"] = edit_regions_by_page
     pages_to_ocr = reconciliation["changed_pages"]
-    new_page_markdown = (
-        ollama_ocr_selected_pdf_pages(pdf_file, pages_to_ocr)
-        if pages_to_ocr
-        else {}
-    )
+    if pages_to_ocr:
+        if edit_regions_by_page:
+            new_page_markdown = ollama_ocr_selected_pdf_pages(
+                pdf_file,
+                pages_to_ocr,
+                edit_regions_by_page=edit_regions_by_page,
+            )
+        else:
+            new_page_markdown = ollama_ocr_selected_pdf_pages(pdf_file, pages_to_ocr)
+    else:
+        new_page_markdown = {}
 
     page_transcriptions: list[str] = []
     updated_pages: list[dict] = []
@@ -1969,9 +2347,25 @@ def local_ollama_ocr_pdf_incremental(
         existing_md_pages=existing_md_pages,
     )
     changed_set = set(reconciliation["changed_pages"])
+    edit_regions_by_page = reconciliation.get("edit_regions_by_page") or {}
+    extracted_visual_dir = image_dir / "extracted_visuals"
+    if edit_regions_by_page and changed_set:
+        apply_manual_edit_images_for_changed_pages(
+            pdf_file,
+            list(changed_set),
+            edit_regions_by_page,
+            page_transcriptions,
+            extracted_visual_dir,
+            obsidian_image_folder,
+        )
     for index, page_text in enumerate(page_transcriptions):
         if (index + 1) in changed_set or not existing_md_pages:
             page_transcriptions[index] = convert_hash_lines_to_tasks(page_text)
+    if edit_regions_by_page:
+        remove_unreferenced_extracted_visual_files(
+            extracted_visual_dir,
+            page_transcriptions,
+        )
     update_page_cache_markdown(note_file, page_transcriptions)
     log(f"Incremental local Ollama OCR finished: {pdf_file}")
     return format_ocr_pages(page_transcriptions, preamble=preamble)
@@ -2808,8 +3202,9 @@ def hybrid_marker_olmocr_pdf(
     )
 
     if reconciliation is not None:
-        marker_pages_to_process = reconciliation["changed_pages"]
-        if not marker_pages_to_process:
+        all_changed_pages = reconciliation["changed_pages"]
+        edit_regions_by_page = reconciliation.get("edit_regions_by_page") or {}
+        if not all_changed_pages:
             log("Hybrid Marker page-scope: no changed pages; skipping Marker")
             remove_unreferenced_extracted_visual_files(
                 extracted_visual_dir,
@@ -2818,15 +3213,30 @@ def hybrid_marker_olmocr_pdf(
             update_page_cache_markdown(note_file, page_transcriptions)
             return format_ocr_pages(page_transcriptions, preamble=preamble)
 
-        if should_unload_before_marker:
+        total_visuals = 0
+        placed_count = 0
+        manual_pages = [p for p in all_changed_pages if p in edit_regions_by_page]
+        if manual_pages:
+            manual_count = apply_manual_edit_images_for_changed_pages(
+                pdf_file,
+                manual_pages,
+                edit_regions_by_page,
+                page_transcriptions,
+                extracted_visual_dir,
+                obsidian_image_folder,
+            )
+            total_visuals += manual_count
+            placed_count += manual_count
+
+        marker_pages_to_process = [p for p in all_changed_pages if p not in edit_regions_by_page]
+        if marker_pages_to_process and should_unload_before_marker:
             log("Hybrid Marker + Ollama: unloading Ollama model before starting Marker (keep_alive=0)")
             unload_local_ollama_model_via_api(LOCAL_OLLAMA_MODEL)
 
-        log(f"Hybrid Marker page-scope: processing changed pages {marker_pages_to_process}")
+        if marker_pages_to_process:
+            log(f"Hybrid Marker page-scope: processing changed pages {marker_pages_to_process}")
         pages_without_marker_visuals: list[int] = []
         with tempfile.TemporaryDirectory(prefix="supsidian-hybrid-marker-") as temporary_directory:
-            total_visuals = 0
-            placed_count = 0
             for changed_index, page_number in enumerate(marker_pages_to_process, start=1):
                 marker_dir = Path(temporary_directory) / f"marker_page_{page_number:03d}"
                 try:
@@ -2886,7 +3296,7 @@ def hybrid_marker_olmocr_pdf(
             total_visuals += fallback_saved
             placed_count += fallback_placed
 
-        for page_number in marker_pages_to_process:
+        for page_number in all_changed_pages:
             if 1 <= page_number <= len(page_transcriptions):
                 page_transcriptions[page_number - 1] = convert_hash_lines_to_tasks(
                     page_transcriptions[page_number - 1]
@@ -3684,6 +4094,7 @@ def cloud_vlm_ocr_selected_pdf_pages(
     extracted_visual_dir: Path,
     obsidian_image_folder: str,
     existing_page_transcriptions: list[str] | None = None,
+    edit_regions_by_page: dict[int, list[dict]] | None = None,
 ) -> tuple[dict[int, str], dict[int, list[str]]]:
     if not page_numbers:
         return {}, {}
@@ -3742,7 +4153,14 @@ def cloud_vlm_ocr_selected_pdf_pages(
                 alpha=PAGE_HASH_ALPHA,
             )
             page_image_bytes = pixmap.tobytes("png")
-            if CLOUD_SKIP_BLANK_PAGES_LOCALLY and is_page_blank_locally(page_image_bytes):
+            page_regions = (edit_regions_by_page or {}).get(page_number, [])
+            ocr_input_bytes = (
+                mask_page_image_bytes_for_ocr(page_image_bytes, page_regions)
+                if page_regions
+                else page_image_bytes
+            )
+
+            if CLOUD_SKIP_BLANK_PAGES_LOCALLY and is_page_blank_locally(ocr_input_bytes):
                 log(
                     f"Cloud OCR privacy optimization: skipped blank page {page_number} locally "
                     "without external upload"
@@ -3752,11 +4170,22 @@ def cloud_vlm_ocr_selected_pdf_pages(
                     page_number,
                     existing_page_transcriptions or [],
                 )
-                page_transcriptions[page_number] = ""
-                page_assets[page_number] = []
+                if page_regions:
+                    manual_embeds, manual_assets = extract_manual_image_regions_for_page(
+                        page_image_bytes,
+                        page_regions,
+                        page_number,
+                        extracted_visual_dir,
+                        obsidian_image_folder,
+                    )
+                    page_transcriptions[page_number] = append_extracted_visuals("", manual_embeds) if manual_embeds else ""
+                    page_assets[page_number] = manual_assets
+                else:
+                    page_transcriptions[page_number] = ""
+                    page_assets[page_number] = []
                 continue
 
-            upload_image_bytes = prepare_cloud_upload_image_bytes(page_image_bytes)
+            upload_image_bytes = prepare_cloud_upload_image_bytes(ocr_input_bytes)
             raw_markdown, visuals = call_cloud_vlm_ocr_page(
                 selected_provider,
                 upload_image_bytes,
@@ -3769,14 +4198,30 @@ def cloud_vlm_ocr_selected_pdf_pages(
                 page_number,
                 existing_page_transcriptions or [],
             )
-            page_markdown, saved_assets = apply_cloud_visuals_to_page_markdown(
-                raw_markdown,
-                page_image_bytes,
-                visuals,
-                page_number,
-                extracted_visual_dir,
-                obsidian_image_folder,
-            )
+            if page_regions:
+                # Strip any leftover placeholder tokens if the model emitted any on a manually edited page
+                cleaned_md = re.sub(r"\[\[VISUAL_\d+\]\]", "", raw_markdown).strip()
+                manual_embeds, saved_assets = extract_manual_image_regions_for_page(
+                    page_image_bytes,
+                    page_regions,
+                    page_number,
+                    extracted_visual_dir,
+                    obsidian_image_folder,
+                )
+                page_markdown = (
+                    append_extracted_visuals(cleaned_md, manual_embeds)
+                    if manual_embeds
+                    else cleaned_md
+                )
+            else:
+                page_markdown, saved_assets = apply_cloud_visuals_to_page_markdown(
+                    raw_markdown,
+                    page_image_bytes,
+                    visuals,
+                    page_number,
+                    extracted_visual_dir,
+                    obsidian_image_folder,
+                )
             page_transcriptions[page_number] = page_markdown
             page_assets[page_number] = saved_assets
     finally:
@@ -3799,7 +4244,11 @@ def cloud_vlm_ocr_pdf(
     log(f"Starting {selected_provider} cloud OCR ({model}): {pdf_file}")
 
     if note_file is not None:
-        current_page_hashes = render_pdf_page_hashes(pdf_file)
+        base_page_hashes = render_pdf_page_hashes(pdf_file)
+        current_page_hashes, edit_regions_by_page = effective_page_hashes_with_edit_regions(
+            base_page_hashes,
+            note_file,
+        )
         cache = load_page_cache(note_file) or {}
         cached_pages = cache.get("pages", [])
         if not isinstance(cached_pages, list):
@@ -3826,18 +4275,28 @@ def cloud_vlm_ocr_pdf(
             ordered_page["markdown"] or ""
             for ordered_page in reconciliation["ordered_pages"]
         ]
-        new_page_markdown, new_page_assets = (
-            cloud_vlm_ocr_selected_pdf_pages(
-                pdf_file,
-                pages_to_ocr,
-                selected_provider,
-                extracted_visual_dir,
-                obsidian_image_folder,
-                existing_page_transcriptions=reused_page_texts,
-            )
-            if pages_to_ocr
-            else ({}, {})
-        )
+        if pages_to_ocr:
+            if edit_regions_by_page:
+                new_page_markdown, new_page_assets = cloud_vlm_ocr_selected_pdf_pages(
+                    pdf_file,
+                    pages_to_ocr,
+                    selected_provider,
+                    extracted_visual_dir,
+                    obsidian_image_folder,
+                    existing_page_transcriptions=reused_page_texts,
+                    edit_regions_by_page=edit_regions_by_page,
+                )
+            else:
+                new_page_markdown, new_page_assets = cloud_vlm_ocr_selected_pdf_pages(
+                    pdf_file,
+                    pages_to_ocr,
+                    selected_provider,
+                    extracted_visual_dir,
+                    obsidian_image_folder,
+                    existing_page_transcriptions=reused_page_texts,
+                )
+        else:
+            new_page_markdown, new_page_assets = ({}, {})
 
         page_transcriptions: list[str] = []
         updated_pages: list[dict] = []
@@ -5428,6 +5887,12 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--prepare-edit-preview",
+        action="store_true",
+        help="Prepare rendered page PNGs and saved Sync Edit Mode regions for --file.",
+    )
+
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Show current sync status and important paths.",
@@ -5493,6 +5958,11 @@ def main() -> None:
         setup()
     elif args.diagnose:
         diagnose()
+    elif args.prepare_edit_preview:
+        if not args.file:
+            raise SystemExit("--prepare-edit-preview requires --file <path>.")
+        payload = prepare_edit_preview_payload(args.file, folder_name=args.folder)
+        print(f"SUPSIDIAN_EDIT_PREVIEW:{json.dumps(payload)}", flush=True)
     elif args.once or args.folder or args.file:
         sync_now_with_summary(folder_name=args.folder, note_file_filter=args.file)
     elif args.status:
