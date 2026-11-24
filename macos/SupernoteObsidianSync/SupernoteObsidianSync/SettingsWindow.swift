@@ -127,6 +127,54 @@ enum OCRReasoningEffort: String, CaseIterable, Identifiable {
     }
 }
 
+enum AnnotatedPDFPagesMode: String, CaseIterable, Identifiable {
+    case annotatedOnly = "annotated_only"
+    case allPages = "all_pages"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .annotatedOnly:
+            return "Only annotated pages (Nur annotierte Seiten)"
+        case .allPages:
+            return "All pages (Alle Seiten)"
+        }
+    }
+
+    static func normalized(from rawValue: String) -> AnnotatedPDFPagesMode {
+        let cleaned = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["all", "all_pages"].contains(cleaned) {
+            return .allPages
+        }
+        return .annotatedOnly
+    }
+}
+
+enum AnnotatedPDFColorMode: String, CaseIterable, Identifiable {
+    case color = "color"
+    case bw = "bw"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .color:
+            return "Color (Farbig)"
+        case .bw:
+            return "Black & White (Schwarzweiss)"
+        }
+    }
+
+    static func normalized(from rawValue: String) -> AnnotatedPDFColorMode {
+        let cleaned = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["bw", "grayscale", "black_and_white", "monochrome", "sw"].contains(cleaned) {
+            return .bw
+        }
+        return .color
+    }
+}
+
 enum OCRProvider: String, CaseIterable, Identifiable {
     case mistral
     case gemini
@@ -276,6 +324,8 @@ struct SyncConfig: Codable {
     var local_ollama_num_ctx: Int
     var local_ollama_unload_after_note: Bool
     var hybrid_marker_command: String
+    var annotated_pdf_pages_mode: String
+    var annotated_pdf_color_mode: String
     var notebooks: [NotebookConfig]
 
     static let `default` = SyncConfig(
@@ -302,6 +352,8 @@ struct SyncConfig: Codable {
         local_ollama_num_ctx: 8192,
         local_ollama_unload_after_note: true,
         hybrid_marker_command: "marker_single",
+        annotated_pdf_pages_mode: AnnotatedPDFPagesMode.annotatedOnly.rawValue,
+        annotated_pdf_color_mode: AnnotatedPDFColorMode.color.rawValue,
         notebooks: []
     )
 
@@ -329,6 +381,8 @@ struct SyncConfig: Codable {
         case local_ollama_num_ctx
         case local_ollama_unload_after_note
         case hybrid_marker_command
+        case annotated_pdf_pages_mode
+        case annotated_pdf_color_mode
         case notebooks
     }
 
@@ -356,6 +410,8 @@ struct SyncConfig: Codable {
         local_ollama_num_ctx: Int,
         local_ollama_unload_after_note: Bool,
         hybrid_marker_command: String,
+        annotated_pdf_pages_mode: String = AnnotatedPDFPagesMode.annotatedOnly.rawValue,
+        annotated_pdf_color_mode: String = AnnotatedPDFColorMode.color.rawValue,
         notebooks: [NotebookConfig]
     ) {
         self.vault_dir = vault_dir
@@ -381,6 +437,8 @@ struct SyncConfig: Codable {
         self.local_ollama_num_ctx = local_ollama_num_ctx
         self.local_ollama_unload_after_note = local_ollama_unload_after_note
         self.hybrid_marker_command = hybrid_marker_command
+        self.annotated_pdf_pages_mode = annotated_pdf_pages_mode
+        self.annotated_pdf_color_mode = annotated_pdf_color_mode
         self.notebooks = notebooks
     }
 
@@ -412,6 +470,12 @@ struct SyncConfig: Codable {
         self.local_ollama_num_ctx = try container.decodeIfPresent(Int.self, forKey: .local_ollama_num_ctx) ?? 8192
         self.local_ollama_unload_after_note = try container.decodeIfPresent(Bool.self, forKey: .local_ollama_unload_after_note) ?? true
         self.hybrid_marker_command = try container.decodeIfPresent(String.self, forKey: .hybrid_marker_command) ?? "marker_single"
+        self.annotated_pdf_pages_mode = AnnotatedPDFPagesMode.normalized(
+            from: try container.decodeIfPresent(String.self, forKey: .annotated_pdf_pages_mode) ?? AnnotatedPDFPagesMode.annotatedOnly.rawValue
+        ).rawValue
+        self.annotated_pdf_color_mode = AnnotatedPDFColorMode.normalized(
+            from: try container.decodeIfPresent(String.self, forKey: .annotated_pdf_color_mode) ?? AnnotatedPDFColorMode.color.rawValue
+        ).rawValue
         self.notebooks = try container.decodeIfPresent([NotebookConfig].self, forKey: .notebooks) ?? []
     }
 }
@@ -589,6 +653,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var localOllamaNumCtx = "8192"
     @Published var localOllamaUnloadAfterNote = true
     @Published var hybridMarkerCommand = "marker_single"
+    @Published var annotatedPDFPagesMode = AnnotatedPDFPagesMode.annotatedOnly.rawValue
+    @Published var annotatedPDFColorMode = AnnotatedPDFColorMode.color.rawValue
     @Published var mistralApiKey = ""
     @Published var notebooks: [NotebookConfig] = []
     @Published var selectedNotebookID: UUID? = nil
@@ -713,6 +779,8 @@ final class SettingsViewModel: ObservableObject {
                 hybrid_marker_command: hybridMarkerCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "marker_single"
                     : hybridMarkerCommand.trimmingCharacters(in: .whitespacesAndNewlines),
+                annotated_pdf_pages_mode: selectedAnnotatedPDFPagesMode.rawValue,
+                annotated_pdf_color_mode: selectedAnnotatedPDFColorMode.rawValue,
                 notebooks: notebooks
             )
 
@@ -800,6 +868,8 @@ final class SettingsViewModel: ObservableObject {
         localOllamaNumCtx = String(config.local_ollama_num_ctx > 0 ? config.local_ollama_num_ctx : 8192)
         localOllamaUnloadAfterNote = config.local_ollama_unload_after_note
         hybridMarkerCommand = config.hybrid_marker_command.isEmpty ? "marker_single" : config.hybrid_marker_command
+        annotatedPDFPagesMode = AnnotatedPDFPagesMode.normalized(from: config.annotated_pdf_pages_mode).rawValue
+        annotatedPDFColorMode = AnnotatedPDFColorMode.normalized(from: config.annotated_pdf_color_mode).rawValue
         let existingIDsByKey = Dictionary(
             notebooks.map { ("\($0.name)|\(($0.source_dir as NSString).expandingTildeInPath)", $0.id) },
             uniquingKeysWith: { first, _ in first }
@@ -1020,6 +1090,24 @@ final class SettingsViewModel: ObservableObject {
         }
         set {
             ocrReasoningEffort = newValue.rawValue
+        }
+    }
+
+    var selectedAnnotatedPDFPagesMode: AnnotatedPDFPagesMode {
+        get {
+            AnnotatedPDFPagesMode.normalized(from: annotatedPDFPagesMode)
+        }
+        set {
+            annotatedPDFPagesMode = newValue.rawValue
+        }
+    }
+
+    var selectedAnnotatedPDFColorMode: AnnotatedPDFColorMode {
+        get {
+            AnnotatedPDFColorMode.normalized(from: annotatedPDFColorMode)
+        }
+        set {
+            annotatedPDFColorMode = newValue.rawValue
         }
     }
 
@@ -3394,6 +3482,44 @@ struct SettingsView: View {
                 description: "Each tab defines an instruction prompt included in every OCR run, regardless of which OCR provider is selected. Save, load, edit, or toggle individual instruction tabs."
             ) {
                 tabbedCustomOCRInstructionsSection
+            }
+
+            SettingsCard(
+                title: "Annotated PDFs",
+                description: "Sync Supernote-annotated PDF files (.pdf + .pdf.mark) into Obsidian and choose which pages and color mode to include."
+            ) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Picker(
+                        "Pages to include",
+                        selection: Binding(
+                            get: { model.selectedAnnotatedPDFPagesMode },
+                            set: { model.selectedAnnotatedPDFPagesMode = $0 }
+                        )
+                    ) {
+                        ForEach(AnnotatedPDFPagesMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Picker(
+                        "Color mode",
+                        selection: Binding(
+                            get: { model.selectedAnnotatedPDFColorMode },
+                            set: { model.selectedAnnotatedPDFColorMode = $0 }
+                        )
+                    ) {
+                        ForEach(AnnotatedPDFColorMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Text("When a PDF has a companion .pdf.mark file from Supernote, Supsidian composites your handwritten annotations onto the PDF, exports the selected pages in Color or Black & White, embeds the PDF attachment in Obsidian, and runs OCR on those pages.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }

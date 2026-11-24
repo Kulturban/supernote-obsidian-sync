@@ -85,6 +85,8 @@ DEFAULT_CONFIG = {
     "hybrid_marker_highres_image_dpi": 144,
     "hybrid_marker_disable_tqdm": True,
     "hybrid_qwen_visual_fallback": True,
+    "annotated_pdf_pages_mode": "annotated_only",
+    "annotated_pdf_color_mode": "color",
 }
 
 APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -426,6 +428,31 @@ HYBRID_MARKER_HIGHRES_IMAGE_DPI = positive_int_or_default(
 )
 HYBRID_MARKER_DISABLE_TQDM = bool(config.get("hybrid_marker_disable_tqdm", True))
 HYBRID_QWEN_VISUAL_FALLBACK = bool(config.get("hybrid_qwen_visual_fallback", True))
+
+ANNOTATED_PDF_PAGES_MODE_OPTIONS = ("annotated_only", "all_pages")
+ANNOTATED_PDF_COLOR_MODE_OPTIONS = ("color", "bw")
+
+
+def normalize_annotated_pdf_pages_mode(value: object) -> str:
+    cleaned = str(value or "").strip().lower()
+    if cleaned in {"all", "all_pages"}:
+        return "all_pages"
+    return "annotated_only"
+
+
+def normalize_annotated_pdf_color_mode(value: object) -> str:
+    cleaned = str(value or "").strip().lower()
+    if cleaned in {"bw", "grayscale", "black_and_white", "monochrome", "sw"}:
+        return "bw"
+    return "color"
+
+
+ANNOTATED_PDF_PAGES_MODE = normalize_annotated_pdf_pages_mode(
+    config.get("annotated_pdf_pages_mode", "annotated_only")
+)
+ANNOTATED_PDF_COLOR_MODE = normalize_annotated_pdf_color_mode(
+    config.get("annotated_pdf_color_mode", "color")
+)
 LOCAL_OLLAMA_PIPELINE_VERSION = "ollama-pipeline-v2"
 MARKER_VISUAL_MIN_WIDTH_PX = 24
 MARKER_VISUAL_MIN_HEIGHT_PX = 24
@@ -541,16 +568,52 @@ def _file_stability_snapshot(path: Path) -> tuple[int, int, str] | None:
     return (stat.st_size, stat.st_mtime_ns, digest)
 
 
+def resolve_annotated_pdf_pair(path: Path) -> tuple[Path, Path | None]:
+    """
+    Given either a `.pdf` path or a `.pdf.mark` / `.mark` path, return
+    `(pdf_path, mark_path_if_exists)`.
+    """
+    lower_name = path.name.lower()
+    if lower_name.endswith(".pdf.mark"):
+        pdf_path = path.with_name(path.name[:-5])
+        mark_path = path
+    elif lower_name.endswith(".mark"):
+        pdf_path = path.with_suffix(".pdf")
+        mark_path = path
+    else:
+        pdf_path = path
+        candidate_pdf_mark = path.with_name(f"{path.name}.mark")
+        candidate_stem_mark = path.with_suffix(".mark")
+        if candidate_pdf_mark.exists():
+            mark_path = candidate_pdf_mark
+        elif candidate_stem_mark.exists():
+            mark_path = candidate_stem_mark
+        else:
+            mark_path = None
+    return pdf_path, mark_path if (mark_path is not None and mark_path.exists()) else None
+
+
+def is_annotated_pdf_source(path: Path) -> bool:
+    return path.suffix.lower() in {".pdf", ".mark"}
+
+
 def is_file_stable(path: Path, wait_seconds: int, max_attempts: int = 5) -> bool:
-    previous = _file_stability_snapshot(path)
-    if previous is None:
+    targets = [path]
+    if is_annotated_pdf_source(path):
+        pdf_path, mark_path = resolve_annotated_pdf_pair(path)
+        targets = [pdf_path]
+        if mark_path is not None:
+            targets.append(mark_path)
+
+    previous = [_file_stability_snapshot(t) for t in targets]
+    if any(snap is None for snap in previous):
         return False
 
     attempts = max(1, int(max_attempts))
     for _ in range(attempts):
         time.sleep(max(0, wait_seconds))
-        current = _file_stability_snapshot(path)
-        if current is None:
+        current = [_file_stability_snapshot(t) for t in targets]
+        if any(snap is None for snap in current):
             return False
         if current == previous:
             return True
@@ -560,6 +623,20 @@ def is_file_stable(path: Path, wait_seconds: int, max_attempts: int = 5) -> bool
 
 
 def note_state_signature(note_file: Path) -> str:
+    if is_annotated_pdf_source(note_file):
+        pdf_path, mark_path = resolve_annotated_pdf_pair(note_file)
+        pdf_stat = pdf_path.stat()
+        pages_mode = normalize_annotated_pdf_pages_mode(ANNOTATED_PDF_PAGES_MODE)
+        color_mode = normalize_annotated_pdf_color_mode(ANNOTATED_PDF_COLOR_MODE)
+        if mark_path is not None and mark_path.exists():
+            mark_stat = mark_path.stat()
+            return (
+                f"{mark_stat.st_mtime_ns}:{mark_stat.st_size}:"
+                f"{pdf_stat.st_mtime_ns}:{pdf_stat.st_size}:"
+                f"{pages_mode}:{color_mode}"
+            )
+        return f"{pdf_stat.st_mtime_ns}:{pdf_stat.st_size}:{pages_mode}:{color_mode}"
+
     stat = note_file.stat()
     return f"{stat.st_mtime_ns}:{stat.st_size}"
 
@@ -601,8 +678,9 @@ def replace_file_atomically(source: Path, destination: Path) -> None:
 
 
 def safe_name(note_file: Path) -> str:
-    folder_name = note_file.parent.name
-    file_name = note_file.stem
+    target = resolve_annotated_pdf_pair(note_file)[0] if is_annotated_pdf_source(note_file) else note_file
+    folder_name = target.parent.name
+    file_name = target.stem
 
     if folder_name == SOURCE_DIR.name:
         name = file_name
@@ -613,7 +691,180 @@ def safe_name(note_file: Path) -> str:
     return name or "Untitled Supernote"
 
 
+def extract_mark_page_overlays(mark_file: Path, color_mode: str = "color") -> dict[int, bytes]:
+    """
+    Extract transparent PNG overlays from a Supernote `.pdf.mark` file, keyed by
+    1-based PDF page number. Only pages with non-empty visible strokes are returned.
+    """
+    try:
+        import supernotelib
+        from supernotelib import color as sn_color
+        from supernotelib import converter as sn_converter
+    except ImportError as exc:
+        raise RuntimeError(
+            "Annotated PDF (.mark) support requires supernotelib in the active Supsidian Python environment."
+        ) from exc
+
+    normalized_color = normalize_annotated_pdf_color_mode(color_mode)
+    if normalized_color == "color":
+        # High-contrast color ink palette (black/navy, royal blue, red-orange accent, white)
+        palette = sn_color.ColorPalette(
+            sn_color.MODE_RGB,
+            (0x0B3D91, 0x1A5FB4, 0xD12C1F, 0xFEFEFE),
+            (0x1A5FB4, 0xD12C1F),
+        )
+    else:
+        palette = sn_color.DEFAULT_RGB_COLORPALETTE
+
+    notebook = supernotelib.load_notebook(str(mark_file), policy="loose")
+    image_converter = sn_converter.ImageConverter(notebook, palette=palette)
+    vo_no_bg = sn_converter.build_visibility_overlay(
+        background=sn_converter.VisibilityOverlay.INVISIBLE
+    )
+
+    footer = notebook.get_metadata().footer if notebook.get_metadata() is not None else {}
+    page_keys = [key for key in (footer or {}).keys() if str(key).startswith("PAGE")]
+
+    overlays: dict[int, bytes] = {}
+    total_pages = notebook.get_total_pages()
+    for mark_index in range(total_pages):
+        pdf_page_number = mark_index + 1
+        if mark_index < len(page_keys):
+            raw_suffix = str(page_keys[mark_index])[4:]
+            if raw_suffix.isdigit() and int(raw_suffix) >= 1:
+                pdf_page_number = int(raw_suffix)
+
+        rgba_image = image_converter.convert(mark_index, visibility_overlay=vo_no_bg).convert("RGBA")
+        alpha_channel = rgba_image.getchannel("A")
+        if alpha_channel.getbbox() is None:
+            continue
+        non_transparent_pixels = sum(alpha_channel.histogram()[1:])
+        if non_transparent_pixels < 12:
+            continue
+
+        buf = io.BytesIO()
+        rgba_image.save(buf, format="PNG")
+        overlays[pdf_page_number] = buf.getvalue()
+
+    return overlays
+
+
+def convert_annotated_pdf_to_pdf(
+    source_path: Path,
+    destination_pdf_file: Path,
+    pages_mode: str | None = None,
+    color_mode: str | None = None,
+) -> list[int]:
+    """
+    Build the Obsidian attachment PDF from an annotated Supernote PDF (`.pdf` + optional `.pdf.mark`),
+    applying `pages_mode` ('annotated_only' vs 'all_pages') and `color_mode` ('color' vs 'bw').
+    Returns the 1-based original PDF page numbers included in `destination_pdf_file`.
+    """
+    try:
+        import fitz  # PyMuPDF
+    except ImportError as exc:
+        raise RuntimeError(
+            "Annotated PDF processing requires PyMuPDF. Install it in the active Supsidian Python environment."
+        ) from exc
+
+    effective_pages_mode = normalize_annotated_pdf_pages_mode(
+        ANNOTATED_PDF_PAGES_MODE if pages_mode is None else pages_mode
+    )
+    effective_color_mode = normalize_annotated_pdf_color_mode(
+        ANNOTATED_PDF_COLOR_MODE if color_mode is None else color_mode
+    )
+
+    pdf_path, mark_path = resolve_annotated_pdf_pair(source_path)
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"Source PDF not found for annotated PDF sync: {pdf_path}")
+
+    destination_pdf_file.parent.mkdir(parents=True, exist_ok=True)
+    log(
+        f"Processing annotated PDF: {pdf_path} "
+        f"(mark={mark_path.name if mark_path else 'none'}, "
+        f"pages_mode={effective_pages_mode}, color_mode={effective_color_mode})"
+    )
+
+    overlays: dict[int, bytes] = {}
+    if mark_path is not None and mark_path.exists():
+        overlays = extract_mark_page_overlays(mark_path, color_mode=effective_color_mode)
+
+    src_doc = fitz.open(pdf_path)
+    try:
+        total_pdf_pages = len(src_doc)
+        if total_pdf_pages == 0:
+            raise RuntimeError(f"Annotated PDF has 0 pages: {pdf_path}")
+
+        annotated_page_numbers: list[int] = []
+        for page_num in range(1, total_pdf_pages + 1):
+            has_mark = page_num in overlays
+            has_pdf_annot = src_doc[page_num - 1].first_annot is not None
+            if has_mark or has_pdf_annot:
+                annotated_page_numbers.append(page_num)
+
+        if effective_pages_mode == "annotated_only" and annotated_page_numbers:
+            selected_page_numbers = annotated_page_numbers
+        else:
+            selected_page_numbers = list(range(1, total_pdf_pages + 1))
+
+        out_doc = fitz.open()
+        try:
+            render_scale = 200.0 / 72.0
+            for page_num in selected_page_numbers:
+                if effective_color_mode == "color":
+                    out_doc.insert_pdf(src_doc, from_page=page_num - 1, to_page=page_num - 1)
+                    out_page = out_doc[-1]
+                    if page_num in overlays:
+                        out_page.insert_image(
+                            out_page.rect,
+                            stream=overlays[page_num],
+                            overlay=True,
+                        )
+                else:
+                    temp_doc = fitz.open()
+                    try:
+                        temp_doc.insert_pdf(src_doc, from_page=page_num - 1, to_page=page_num - 1)
+                        temp_page = temp_doc[0]
+                        if page_num in overlays:
+                            temp_page.insert_image(
+                                temp_page.rect,
+                                stream=overlays[page_num],
+                                overlay=True,
+                            )
+                        gray_pix = temp_page.get_pixmap(
+                            matrix=fitz.Matrix(render_scale, render_scale),
+                            colorspace=fitz.csGRAY,
+                            alpha=False,
+                        )
+                        out_page = out_doc.new_page(
+                            width=temp_page.rect.width,
+                            height=temp_page.rect.height,
+                        )
+                        out_page.insert_image(
+                            out_page.rect,
+                            stream=gray_pix.tobytes("png"),
+                        )
+                    finally:
+                        temp_doc.close()
+
+            out_doc.save(destination_pdf_file)
+        finally:
+            out_doc.close()
+    finally:
+        src_doc.close()
+
+    log(
+        f"Annotated PDF created: {destination_pdf_file} "
+        f"(pages {selected_page_numbers} of {total_pdf_pages})"
+    )
+    return selected_page_numbers
+
+
 def convert_note_to_pdf(note_file: Path, pdf_file: Path) -> None:
+    if is_annotated_pdf_source(note_file):
+        convert_annotated_pdf_to_pdf(note_file, pdf_file)
+        return
+
     pdf_file.parent.mkdir(parents=True, exist_ok=True)
 
     if not SUPERNOTE_TOOL_PATH.exists():
@@ -3909,21 +4160,75 @@ def process_note(note_file: Path) -> None:
     log(f"Done: {md_file}")
 
 
+def pdf_has_native_annotations(pdf_path: Path) -> bool:
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return False
+
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception:
+        return False
+
+    try:
+        return any(page.first_annot is not None for page in doc)
+    finally:
+        doc.close()
+
+
+def discover_syncable_files_in_source(source_dir: Path) -> list[Path]:
+    """
+    Discover all syncable files in `source_dir`:
+    - `*.note` files
+    - annotated `*.pdf` files (paired with `<name>.pdf.mark` / `<name>.mark` or containing PDF annotations)
+    """
+    discovered: dict[str, Path] = {}
+    for note_file in sorted(source_dir.rglob("*.note")):
+        discovered[str(note_file)] = note_file
+
+    for mark_file in sorted(source_dir.rglob("*.mark")):
+        pdf_path, _ = resolve_annotated_pdf_pair(mark_file)
+        if pdf_path.is_file():
+            discovered[str(pdf_path)] = pdf_path
+
+    for pdf_file in sorted(source_dir.rglob("*.pdf")):
+        key = str(pdf_file)
+        if key in discovered:
+            continue
+        _, mark_path = resolve_annotated_pdf_pair(pdf_file)
+        if mark_path is not None or pdf_has_native_annotations(pdf_file):
+            discovered[key] = pdf_file
+
+    return sorted(discovered.values())
+
+
 def select_note_files_in_source(
     source_dir: Path,
     note_file_filter: str | None = None,
 ) -> list[Path]:
-    all_notes = sorted(source_dir.rglob("*.note"))
+    all_notes = discover_syncable_files_in_source(source_dir)
     if note_file_filter is None or not str(note_file_filter).strip():
         return all_notes
 
-    target = str(note_file_filter).strip()
+    raw_target = str(note_file_filter).strip()
+    if raw_target.lower().endswith(".pdf.mark"):
+        raw_target = raw_target[:-5]
+    elif raw_target.lower().endswith(".mark"):
+        raw_target = raw_target[:-5] + ".pdf"
+
+    target = raw_target
     target_folded = target.casefold()
     resolved_target: Path | None = None
     try:
         resolved_target = Path(target).expanduser().resolve()
     except OSError:
         resolved_target = None
+
+    # If the user explicitly passed a .pdf path inside source_dir via --file, allow it even without .mark
+    if resolved_target is not None and resolved_target.is_file() and resolved_target.suffix.lower() == ".pdf":
+        if is_path_inside(resolved_target, source_dir) and resolved_target not in all_notes:
+            all_notes = sorted([*all_notes, resolved_target])
 
     exact_matches: list[Path] = []
     for note_file in all_notes:

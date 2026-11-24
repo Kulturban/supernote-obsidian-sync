@@ -213,3 +213,116 @@ def test_cloud_ocr_skips_blank_pages_locally_without_external_upload(
     assert api_calls == [2]
     assert transcriptions[1] == ""
     assert transcriptions[2] == "Transcribed page 2"
+
+
+def test_discover_syncable_files_includes_annotated_pdfs_and_ignores_plain_pdfs(
+    load_sync_module,
+    tmp_path: Path,
+) -> None:
+    fitz = pytest.importorskip("fitz")
+    module = load_sync_module()
+
+    source_dir = tmp_path / "Supernote" / "Reading"
+    source_dir.mkdir(parents=True)
+
+    note_file = source_dir / "Notes.note"
+    note_file.write_bytes(b"note-bytes")
+
+    annotated_pdf = source_dir / "Paper.pdf"
+    annotated_mark = source_dir / "Paper.pdf.mark"
+    plain_pdf = source_dir / "Unannotated.pdf"
+
+    for target_pdf in (annotated_pdf, plain_pdf):
+        doc = fitz.open()
+        try:
+            p = doc.new_page(width=300, height=400)
+            p.insert_text((30, 60), "Base PDF text", fontsize=14)
+            doc.save(target_pdf)
+        finally:
+            doc.close()
+
+    annotated_mark.write_bytes(b"mark-bytes")
+
+    discovered = module.discover_syncable_files_in_source(source_dir)
+    assert discovered == [note_file, annotated_pdf]
+
+
+def test_convert_annotated_pdf_supports_annotated_only_all_pages_color_and_bw(
+    load_sync_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+
+    module = load_sync_module(
+        {
+            "annotated_pdf_pages_mode": "annotated_only",
+            "annotated_pdf_color_mode": "color",
+        }
+    )
+
+    source_pdf = tmp_path / "Article.pdf"
+    source_mark = tmp_path / "Article.pdf.mark"
+    source_mark.write_bytes(b"fake-mark")
+
+    doc = fitz.open()
+    try:
+        for idx in range(1, 4):
+            page = doc.new_page(width=300, height=400)
+            page.insert_text((30, 50), f"PDF Page {idx}", fontsize=14, color=(0.8, 0.1, 0.1))
+        doc.save(source_pdf)
+    finally:
+        doc.close()
+
+    overlay_img = Image.new("RGBA", (300, 400), (0, 0, 0, 0))
+    for x in range(40, 120):
+        for y in range(90, 110):
+            overlay_img.putpixel((x, y), (20, 85, 215, 255))
+    import io
+    buf = io.BytesIO()
+    overlay_img.save(buf, format="PNG")
+    overlay_bytes = buf.getvalue()
+
+    def fake_extract_overlays(mark_file: Path, color_mode: str = "color"):
+        assert mark_file == source_mark
+        return {2: overlay_bytes}
+
+    monkeypatch.setattr(module, "extract_mark_page_overlays", fake_extract_overlays)
+
+    # 1. Only annotated pages + Color
+    out_annotated_only = tmp_path / "out_annotated_only.pdf"
+    module.convert_annotated_pdf_to_pdf(
+        source_pdf,
+        out_annotated_only,
+        pages_mode="annotated_only",
+        color_mode="color",
+    )
+    with fitz.open(out_annotated_only) as exported:
+        assert len(exported) == 1
+        assert "PDF Page 2" in exported[0].get_text("text")
+
+    # 2. All pages + Black & White
+    out_all_bw = tmp_path / "out_all_bw.pdf"
+    module.convert_annotated_pdf_to_pdf(
+        source_pdf,
+        out_all_bw,
+        pages_mode="all_pages",
+        color_mode="bw",
+    )
+    with fitz.open(out_all_bw) as exported_bw:
+        assert len(exported_bw) == 3
+        pix = exported_bw[1].get_pixmap(alpha=False)
+        # Verify grayscale rendering (R == G == B across sampled pixels)
+        sample = pix.pixel(60, 100)
+        assert sample[0] == sample[1] == sample[2]
+
+    # 3. Changing pages_mode or color_mode changes note_state_signature
+    sig_annotated_color = module.note_state_signature(source_pdf)
+    module.ANNOTATED_PDF_PAGES_MODE = "all_pages"
+    sig_all_color = module.note_state_signature(source_pdf)
+    module.ANNOTATED_PDF_COLOR_MODE = "bw"
+    sig_all_bw = module.note_state_signature(source_pdf)
+
+    assert len({sig_annotated_color, sig_all_color, sig_all_bw}) == 3
+

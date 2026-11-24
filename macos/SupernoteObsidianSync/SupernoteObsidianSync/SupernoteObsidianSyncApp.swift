@@ -228,25 +228,66 @@ struct MenuSetupStatusView: View {
         return decoded
     }
 
-    private func isFileModified(atPath path: String, recordedSignature: String) -> Bool {
-        let parts = recordedSignature.split(separator: ":")
-        guard parts.count == 2,
-              let recordedMtimeNs = Int64(parts[0]),
-              let recordedSize = Int64(parts[1]),
-              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+    private func companionMarkPath(forPDFURL pdfURL: URL) -> String? {
+        let dirURL = pdfURL.deletingLastPathComponent()
+        let pdfMarkURL = dirURL.appendingPathComponent("\(pdfURL.lastPathComponent).mark")
+        if FileManager.default.fileExists(atPath: pdfMarkURL.path) {
+            return pdfMarkURL.resolvingSymlinksInPath().path
+        }
+        let stemMarkURL = dirURL.appendingPathComponent("\(pdfURL.deletingPathExtension().lastPathComponent).mark")
+        if FileManager.default.fileExists(atPath: stemMarkURL.path) {
+            return stemMarkURL.resolvingSymlinksInPath().path
+        }
+        return nil
+    }
+
+    private func matchesRecordedStat(atPath path: String, recordedMtimeNs: Int64, recordedSize: Int64) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let currentSize = (attrs[.size] as? NSNumber)?.int64Value,
               let modDate = attrs[.modificationDate] as? Date
         else {
-            return true
+            return false
         }
-
         if currentSize != recordedSize {
-            return true
+            return false
         }
-
         let recordedSeconds = Double(recordedMtimeNs) / 1_000_000_000.0
         let currentSeconds = modDate.timeIntervalSince1970
-        return abs(currentSeconds - recordedSeconds) > 0.005
+        return abs(currentSeconds - recordedSeconds) <= 0.005
+    }
+
+    private func isFileModified(
+        atPath path: String,
+        companionMarkPath: String? = nil,
+        recordedSignature: String
+    ) -> Bool {
+        let parts = recordedSignature.split(separator: ":")
+        if let companionMarkPath {
+            guard parts.count == 6,
+                  let markMtimeNs = Int64(parts[0]),
+                  let markSize = Int64(parts[1]),
+                  let pdfMtimeNs = Int64(parts[2]),
+                  let pdfSize = Int64(parts[3])
+            else {
+                return true
+            }
+            let recordedPagesMode = String(parts[4])
+            let recordedColorMode = String(parts[5])
+            if recordedPagesMode != model.selectedAnnotatedPDFPagesMode.rawValue
+                || recordedColorMode != model.selectedAnnotatedPDFColorMode.rawValue {
+                return true
+            }
+            return !matchesRecordedStat(atPath: companionMarkPath, recordedMtimeNs: markMtimeNs, recordedSize: markSize)
+                || !matchesRecordedStat(atPath: path, recordedMtimeNs: pdfMtimeNs, recordedSize: pdfSize)
+        }
+
+        guard parts.count == 2,
+              let recordedMtimeNs = Int64(parts[0]),
+              let recordedSize = Int64(parts[1])
+        else {
+            return true
+        }
+        return !matchesRecordedStat(atPath: path, recordedMtimeNs: recordedMtimeNs, recordedSize: recordedSize)
     }
 
     private func expectedObsidianMarkdownExists(
@@ -305,12 +346,24 @@ struct MenuSetupStatusView: View {
         var results: [NoteFileMenuItem] = []
 
         for case let fileURL as URL in enumerator {
-            guard fileURL.pathExtension.lowercased() == "note" else {
-                continue
-            }
+            let ext = fileURL.pathExtension.lowercased()
             let resolvedURL = fileURL.resolvingSymlinksInPath()
             let resolvedPath = resolvedURL.path
             let standardizedPath = fileURL.standardizedFileURL.path
+            let recordedSignature = stateDict[resolvedPath] ?? stateDict[standardizedPath]
+            let markPath: String?
+
+            if ext == "note" {
+                markPath = nil
+            } else if ext == "pdf" {
+                markPath = companionMarkPath(forPDFURL: resolvedURL)
+                guard markPath != nil || recordedSignature != nil else {
+                    continue
+                }
+            } else {
+                continue
+            }
+
             let relativeLabel: String
             if resolvedPath.hasPrefix(rootPrefix) {
                 relativeLabel = String(resolvedPath.dropFirst(rootPrefix.count))
@@ -320,7 +373,6 @@ struct MenuSetupStatusView: View {
                 relativeLabel = fileURL.lastPathComponent
             }
 
-            let recordedSignature = stateDict[resolvedPath] ?? stateDict[standardizedPath]
             let mdExists = expectedObsidianMarkdownExists(
                 forNoteURL: resolvedURL,
                 sourceRootURL: rootURL,
@@ -329,7 +381,11 @@ struct MenuSetupStatusView: View {
 
             let status: NoteFileSyncStatus
             if let recordedSignature, mdExists {
-                status = isFileModified(atPath: resolvedPath, recordedSignature: recordedSignature)
+                status = isFileModified(
+                    atPath: resolvedPath,
+                    companionMarkPath: markPath,
+                    recordedSignature: recordedSignature
+                )
                     ? .modified
                     : .synced
             } else {
