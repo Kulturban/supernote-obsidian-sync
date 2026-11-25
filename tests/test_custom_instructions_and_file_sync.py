@@ -454,5 +454,75 @@ def test_prepend_ocr_by_header_places_provider_at_top_of_note(
     assert with_hybrid.count("OCR by:") == 1
 
 
+def test_local_ollama_preprocessing_trims_whitespace_and_skips_blank_pages(
+    load_sync_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+    import io
+
+    module = load_sync_module(
+        {
+            "ocr_provider": "local_ollama",
+            "local_ollama_model": "qwen3-vl:8b-instruct",
+        }
+    )
+
+    # 1. Verify whitespace trimming significantly shrinks a partially-written page
+    canvas = Image.new("RGB", (1200, 1600), (255, 255, 255))
+    for x in range(100, 420):
+        for y in range(120, 260):
+            canvas.putpixel((x, y), (30, 30, 30))
+    raw_buf = io.BytesIO()
+    canvas.save(raw_buf, format="PNG")
+
+    processed_bytes, (proc_w, proc_h) = module.preprocess_local_ollama_page_image_bytes(
+        raw_buf.getvalue()
+    )
+    assert 320 <= proc_w <= 400
+    assert 140 <= proc_h <= 220
+
+    # 2. Verify blank pages are skipped locally without calling Ollama HTTP endpoint
+    pdf_file = tmp_path / "local_blank_and_text.pdf"
+    doc = fitz.open()
+    try:
+        doc.new_page(width=400, height=600)  # Page 1: blank
+        p2 = doc.new_page(width=400, height=600)  # Page 2: has content in top third
+        p2.insert_text((40, 80), "Handwritten note line", fontsize=16)
+        doc.save(pdf_file)
+    finally:
+        doc.close()
+
+    http_calls: list[dict] = []
+
+    class FakeResponse:
+        ok = True
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "message": {"content": "Transcribed page 2"},
+                "prompt_eval_count": 120,
+                "eval_count": 8,
+                "done_reason": "stop",
+            }
+
+    def fake_post(url: str, **kwargs):
+        http_calls.append({"url": url, "json": kwargs.get("json")})
+        return FakeResponse()
+
+    monkeypatch.setattr(module.requests, "post", fake_post)
+
+    result = module.ollama_ocr_selected_pdf_pages(pdf_file, [1, 2])
+    assert result[1] == ""
+    assert result[2] == "Transcribed page 2"
+    assert len(http_calls) == 1
+    assert http_calls[0]["json"]["options"]["temperature"] == 0.0
+
+
+
 
 
