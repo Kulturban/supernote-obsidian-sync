@@ -421,4 +421,16 @@ def test_sync_edit_mode_regions_mask_ocr_crop_images_and_reset_when_page_changes
     after_page_change = module.resolve_valid_edit_regions_by_page(note_file, modified_hashes)
     assert 1 not in after_page_change
 
+    # 5. Custom note name and custom Obsidian vault folder overrides
+    regions_payload["custom_note_name"] = "Vorlesung 1 - Zusammenfassung.md"
+    regions_payload["custom_obsidian_folder"] = "Studium/Semester 2"
+    module.save_edit_regions(note_file, regions_payload)
+
+    assert module.safe_name(note_file) == "Vorlesung 1 - Zusammenfassung"
+    assert module.resolve_note_obsidian_folder_rel(note_file) == "Studium/Semester 2"
+    assert module.resolve_note_markdown_path(note_file) == (
+        module.VAULT_DIR / "Studium" / "Semester 2" / "Vorlesung 1 - Zusammenfassung.md"
+    )
+
+
 

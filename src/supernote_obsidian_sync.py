@@ -685,7 +685,21 @@ def replace_file_atomically(source: Path, destination: Path) -> None:
         raise
 
 
-def safe_name(note_file: Path) -> str:
+def sanitize_note_filename_stem(raw_name: str) -> str:
+    cleaned = str(raw_name or "").strip()
+    if cleaned.lower().endswith(".md"):
+        cleaned = cleaned[:-3].strip()
+    elif cleaned.lower().endswith(".note"):
+        cleaned = cleaned[:-5].strip()
+    elif cleaned.lower().endswith(".pdf.mark"):
+        cleaned = cleaned[:-9].strip()
+    elif cleaned.lower().endswith(".pdf"):
+        cleaned = cleaned[:-4].strip()
+    cleaned = "".join(c for c in cleaned if c not in r'\/:*?"<>|').strip()
+    return cleaned
+
+
+def default_safe_name(note_file: Path) -> str:
     target = resolve_annotated_pdf_pair(note_file)[0] if is_annotated_pdf_source(note_file) else note_file
     folder_name = target.parent.name
     file_name = target.stem
@@ -695,8 +709,52 @@ def safe_name(note_file: Path) -> str:
     else:
         name = f"{folder_name} - {file_name}"
 
-    name = "".join(c for c in name if c not in r'\/:*?"<>|').strip()
-    return name or "Untitled Supernote"
+    return sanitize_note_filename_stem(name) or "Untitled Supernote"
+
+
+def safe_name(note_file: Path) -> str:
+    edit_data = load_edit_regions(note_file)
+    if isinstance(edit_data, dict):
+        custom_name = sanitize_note_filename_stem(str(edit_data.get("custom_note_name", "")))
+        if custom_name:
+            return custom_name
+    return default_safe_name(note_file)
+
+
+def _clean_custom_obsidian_folder(note_file: Path) -> str | None:
+    edit_data = load_edit_regions(note_file)
+    if not isinstance(edit_data, dict):
+        return None
+    if "custom_obsidian_folder" not in edit_data:
+        return None
+    raw_value = str(edit_data.get("custom_obsidian_folder", "")).strip()
+    if not raw_value:
+        return None
+    vault_str = str(VAULT_DIR)
+    if raw_value == vault_str:
+        return ""
+    if raw_value.startswith(vault_str + "/"):
+        raw_value = raw_value[len(vault_str) + 1 :]
+    parts = [p for p in Path(raw_value).parts if p not in ("", ".", "..", "/")]
+    return "/".join(parts)
+
+
+def resolve_note_obsidian_folder_rel(note_file: Path) -> str:
+    custom = _clean_custom_obsidian_folder(note_file)
+    if custom is not None:
+        return custom
+    return str(ACTIVE_NOTEBOOK.get("obsidian_note_folder", "")).strip().strip("/")
+
+
+def resolve_note_obsidian_dir(note_file: Path) -> Path:
+    custom = _clean_custom_obsidian_folder(note_file)
+    if custom is not None:
+        return (VAULT_DIR / custom) if custom else VAULT_DIR
+    return OBSIDIAN_NOTE_DIR
+
+
+def resolve_note_markdown_path(note_file: Path) -> Path:
+    return resolve_note_obsidian_dir(note_file) / f"{safe_name(note_file)}.md"
 
 
 def extract_mark_page_overlays(mark_file: Path, color_mode: str = "color") -> dict[int, bytes]:
@@ -1484,9 +1542,24 @@ def prepare_edit_preview_payload(
     finally:
         doc.close()
 
+    edit_data = load_edit_regions(target_note) or {}
+    saved_custom_name = sanitize_note_filename_stem(str(edit_data.get("custom_note_name", "")))
+    saved_custom_folder = str(edit_data.get("custom_obsidian_folder", "")).strip()
+    default_name = default_safe_name(target_note) if target_notebook else target_note.stem
+    default_obsidian_folder = (
+        str(target_notebook.get("obsidian_note_folder", "")).strip()
+        if target_notebook
+        else ""
+    )
+
     return {
         "note_path": str(target_note.expanduser().resolve()),
-        "note_name": safe_name(target_note) if target_notebook else target_note.stem,
+        "note_name": safe_name(target_note) if target_notebook else (saved_custom_name or target_note.stem),
+        "default_note_name": default_name,
+        "custom_note_name": saved_custom_name,
+        "default_obsidian_folder": default_obsidian_folder,
+        "custom_obsidian_folder": saved_custom_folder,
+        "vault_dir": str(VAULT_DIR),
         "folder_name": str(target_notebook.get("name", "")) if target_notebook else (folder_name or ""),
         "edit_regions_path": str(edit_regions_path(target_note)),
         "pages": pages_payload,
@@ -2337,7 +2410,7 @@ def local_ollama_ocr_pdf_incremental(
     note_file: Path,
 ) -> str:
     log(f"Starting incremental local Ollama OCR: {pdf_file}")
-    md_file = OBSIDIAN_NOTE_DIR / f"{safe_name(note_file)}.md"
+    md_file = resolve_note_markdown_path(note_file)
     preamble, existing_md_pages = parse_existing_markdown_note(md_file)
     page_transcriptions, reconciliation = incremental_ollama_page_transcriptions(
         pdf_file,
@@ -3174,7 +3247,7 @@ def hybrid_marker_olmocr_pdf(
     preamble = ""
     existing_md_pages: dict[int, str] = {}
     if note_file is not None:
-        md_file = OBSIDIAN_NOTE_DIR / f"{safe_name(note_file)}.md"
+        md_file = resolve_note_markdown_path(note_file)
         preamble, existing_md_pages = parse_existing_markdown_note(md_file)
         page_transcriptions, reconciliation = incremental_ollama_page_transcriptions(
             pdf_file,
@@ -4257,7 +4330,7 @@ def cloud_vlm_ocr_pdf(
         cached_fingerprint = cached_fingerprint if isinstance(cached_fingerprint, str) else None
 
         fingerprint = ocr_settings_fingerprint(selected_provider)
-        md_file = OBSIDIAN_NOTE_DIR / f"{safe_name(note_file)}.md"
+        md_file = resolve_note_markdown_path(note_file)
         preamble, existing_md_pages = parse_existing_markdown_note(md_file)
 
         if cached_fingerprint and cached_fingerprint != fingerprint:
@@ -4556,7 +4629,7 @@ def _sync_staged_attachments(staged_dir: Path, destination_dir: Path) -> None:
 def process_note(note_file: Path) -> None:
     name = safe_name(note_file)
 
-    md_file = OBSIDIAN_NOTE_DIR / f"{name}.md"
+    md_file = resolve_note_markdown_path(note_file)
     note_attachment_dir = PDF_DIR / name
     obsidian_image_folder = f"{ACTIVE_ATTACHMENT_FOLDER}/{name}"
     pdf_file = note_attachment_dir / f"{name}.pdf"
@@ -4777,7 +4850,7 @@ def scan_active_notebook_once(note_file_filter: str | None = None) -> int:
     for note_file in note_files:
         key = str(note_file)
         current_signature = note_state_signature(note_file)
-        md_file = OBSIDIAN_NOTE_DIR / f"{safe_name(note_file)}.md"
+        md_file = resolve_note_markdown_path(note_file)
 
         if not explicit_single_file and state.get(key) == current_signature and md_file.exists():
             continue

@@ -7,6 +7,7 @@ import SwiftUI
 import Combine
 import AppKit
 import PDFKit
+import CryptoKit
 
 
 enum NoteFileSyncStatus: Int, Equatable {
@@ -377,6 +378,44 @@ struct MenuSetupStatusView: View {
         return !matchesRecordedStat(atPath: path, recordedMtimeNs: recordedMtimeNs, recordedSize: recordedSize)
     }
 
+    private static func slugifyCacheStem(_ value: String) -> String {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mapped = lower.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.alphanumerics.contains(scalar) {
+                return Character(scalar)
+            }
+            return "_"
+        }
+        let parts = String(mapped).split(separator: "_").filter { !$0.isEmpty }
+        return parts.isEmpty ? "notebook" : parts.joined(separator: "_")
+    }
+
+    private func loadCustomDestinationOverrides(forNoteURL noteURL: URL) -> (customName: String?, customFolder: String?) {
+        let resolvedPath = noteURL.resolvingSymlinksInPath().path
+        let digest = SHA256.hash(data: Data(resolvedPath.utf8))
+        let hexPrefix = digest.compactMap { String(format: "%02x", $0) }.joined().prefix(12)
+        let stemSlug = Self.slugifyCacheStem(noteURL.deletingPathExtension().lastPathComponent)
+        let cacheID = "\(stemSlug)-\(hexPrefix)"
+
+        let editRegionsURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Supernote Obsidian Sync/page_cache")
+            .appendingPathComponent(cacheID)
+            .appendingPathComponent("edit_regions.json")
+
+        guard let data = try? Data(contentsOf: editRegionsURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return (nil, nil)
+        }
+
+        let rawName = (json["custom_note_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFolder = (json["custom_obsidian_folder"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (
+            (rawName?.isEmpty == false) ? rawName : nil,
+            (rawFolder?.isEmpty == false) ? rawFolder : nil
+        )
+    }
+
     private func expectedObsidianMarkdownExists(
         forNoteURL noteURL: URL,
         sourceRootURL: URL,
@@ -388,32 +427,41 @@ struct MenuSetupStatusView: View {
         }
 
         let vaultURL = URL(fileURLWithPath: (rawVault as NSString).expandingTildeInPath).resolvingSymlinksInPath()
-        let folderName = noteURL.deletingLastPathComponent().lastPathComponent
-        let rawFilename = noteURL.lastPathComponent
-        let fileStem: String
-        if rawFilename.lowercased().hasSuffix(".pdf.mark") {
-            let pdfName = String(rawFilename.dropLast(5))
-            fileStem = (pdfName as NSString).deletingPathExtension
-        } else {
-            fileStem = noteURL.deletingPathExtension().lastPathComponent
-        }
+        let overrides = loadCustomDestinationOverrides(forNoteURL: noteURL)
         let rawName: String
-        if folderName == sourceRootURL.lastPathComponent {
-            rawName = fileStem
+        if let customName = overrides.customName {
+            rawName = customName
         } else {
-            rawName = "\(folderName) - \(fileStem)"
+            let folderName = noteURL.deletingLastPathComponent().lastPathComponent
+            let rawFilename = noteURL.lastPathComponent
+            let fileStem: String
+            if rawFilename.lowercased().hasSuffix(".pdf.mark") {
+                let pdfName = String(rawFilename.dropLast(5))
+                fileStem = (pdfName as NSString).deletingPathExtension
+            } else {
+                fileStem = noteURL.deletingPathExtension().lastPathComponent
+            }
+            if folderName == sourceRootURL.lastPathComponent {
+                rawName = fileStem
+            } else {
+                rawName = "\(folderName) - \(fileStem)"
+            }
         }
 
         let forbidden = CharacterSet(charactersIn: "\\/:*?\"<>|")
         let cleanedScalars = rawName.unicodeScalars.filter { !forbidden.contains($0) }
-        let safeStem = String(String.UnicodeScalarView(cleanedScalars))
+        var safeStem = String(String.UnicodeScalarView(cleanedScalars))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if safeStem.lowercased().hasSuffix(".md") {
+            safeStem = String(safeStem.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let finalStem = safeStem.isEmpty ? "Untitled Supernote" : safeStem
 
-        let noteFolder = notebook.obsidian_note_folder.trimmingCharacters(in: .whitespacesAndNewlines)
-        let mdURL = vaultURL
-            .appendingPathComponent(noteFolder)
-            .appendingPathComponent("\(finalStem).md")
+        let noteFolder = (overrides.customFolder ?? notebook.obsidian_note_folder)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let mdURL = noteFolder.isEmpty
+            ? vaultURL.appendingPathComponent("\(finalStem).md")
+            : vaultURL.appendingPathComponent(noteFolder).appendingPathComponent("\(finalStem).md")
         return FileManager.default.fileExists(atPath: mdURL.path)
     }
 
@@ -1774,6 +1822,11 @@ struct SyncEditPreviewPage: Codable, Identifiable, Equatable {
 struct SyncEditPreviewPayload: Codable {
     let note_path: String
     let note_name: String
+    let default_note_name: String?
+    let custom_note_name: String?
+    let default_obsidian_folder: String?
+    let custom_obsidian_folder: String?
+    let vault_dir: String?
     let folder_name: String
     let edit_regions_path: String
     var pages: [SyncEditPreviewPage]
@@ -1788,6 +1841,8 @@ private struct SyncEditSavedPageRecord: Codable {
 private struct SyncEditSavedFileRecord: Codable {
     let schema_version: Int
     let note_path: String
+    let custom_note_name: String
+    let custom_obsidian_folder: String
     let updated_at: String
     let pages: [SyncEditSavedPageRecord]
 }
@@ -1799,6 +1854,11 @@ final class SyncEditViewModel: ObservableObject {
     @Published var statusMessage = ""
     @Published var notePath = ""
     @Published var noteName = ""
+    @Published var defaultNoteName = ""
+    @Published var customNoteName = ""
+    @Published var defaultObsidianFolder = ""
+    @Published var customObsidianFolder = ""
+    @Published var vaultDir = ""
     @Published var folderName = ""
     @Published var editRegionsPath = ""
     @Published var pages: [SyncEditPreviewPage] = []
@@ -1830,6 +1890,15 @@ final class SyncEditViewModel: ObservableObject {
                 )
                 self.notePath = payload.note_path
                 self.noteName = payload.note_name
+                self.defaultNoteName = payload.default_note_name ?? payload.note_name
+                self.customNoteName = (payload.custom_note_name?.isEmpty == false)
+                    ? (payload.custom_note_name ?? "")
+                    : self.defaultNoteName
+                self.defaultObsidianFolder = payload.default_obsidian_folder ?? ""
+                self.customObsidianFolder = (payload.custom_obsidian_folder?.isEmpty == false)
+                    ? (payload.custom_obsidian_folder ?? "")
+                    : self.defaultObsidianFolder
+                self.vaultDir = payload.vault_dir ?? SettingsViewModel().vaultDir
                 if !payload.folder_name.isEmpty {
                     self.folderName = payload.folder_name
                 }
@@ -1849,6 +1918,51 @@ final class SyncEditViewModel: ObservableObject {
                 self.statusMessage = ""
             }
         }
+    }
+
+    func chooseObsidianDestinationFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Destination Folder inside Obsidian Vault"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+
+        let rawVault = vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expandedVault = (rawVault as NSString).expandingTildeInPath
+        let vaultURL = rawVault.isEmpty ? nil : URL(fileURLWithPath: expandedVault).standardizedFileURL
+
+        if let vaultURL {
+            let currentRel = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+            let startURL = currentRel.isEmpty ? vaultURL : vaultURL.appendingPathComponent(currentRel)
+            panel.directoryURL = FileManager.default.fileExists(atPath: startURL.path) ? startURL : vaultURL
+        }
+
+        guard panel.runModal() == .OK, let chosenURL = panel.url else {
+            return
+        }
+
+        let chosenStandard = chosenURL.standardizedFileURL.path
+        if let vaultPath = vaultURL?.path, !vaultPath.isEmpty {
+            if chosenStandard == vaultPath {
+                customObsidianFolder = ""
+                statusMessage = "Destination set to vault root."
+                return
+            }
+            if chosenStandard.hasPrefix(vaultPath + "/") {
+                customObsidianFolder = String(chosenStandard.dropFirst(vaultPath.count + 1))
+                statusMessage = "Destination folder updated to '\(customObsidianFolder)'."
+                return
+            }
+        }
+        customObsidianFolder = chosenURL.lastPathComponent
+        statusMessage = "Destination folder updated to '\(customObsidianFolder)'."
+    }
+
+    func resetDestinationToDefault() {
+        customNoteName = defaultNoteName
+        customObsidianFolder = defaultObsidianFolder
+        statusMessage = "Reset filename and vault folder to defaults."
     }
 
     func addRegion(onPage pageNumber: Int, box2D: [Int]) {
@@ -1899,9 +2013,20 @@ final class SyncEditViewModel: ObservableObject {
                 regions: $0.regions
             )
         }
+        let trimmedCustomName = customNoteName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedCustomName = (trimmedCustomName.isEmpty || trimmedCustomName == defaultNoteName)
+            ? ""
+            : trimmedCustomName
+        let trimmedCustomFolder = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedCustomFolder = (trimmedCustomFolder == defaultObsidianFolder)
+            ? ""
+            : trimmedCustomFolder
+
         let record = SyncEditSavedFileRecord(
             schema_version: 1,
             note_path: notePath,
+            custom_note_name: savedCustomName,
+            custom_obsidian_folder: savedCustomFolder,
             updated_at: formatter.string(from: Date()),
             pages: savedPages
         )
@@ -2294,29 +2419,82 @@ struct SyncEditWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             // Top Toolbar
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Sync Edit Mode — \(viewModel.noteName)")
-                        .font(.headline)
-                    Text("Draw rectangles for images (inserted as pictures) or areas to exclude from OCR. Everything else is processed with normal OCR.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                Picker("Draw Mode", selection: $viewModel.activeTool) {
-                    ForEach(SyncEditRegionKind.allCases) { kind in
-                        Text(kind.displayName).tag(kind)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sync Edit Mode — \(viewModel.noteName)")
+                            .font(.headline)
+                        Text("Draw rectangles for images (inserted as pictures) or areas to exclude from OCR. Everything else is processed with normal OCR.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 420)
 
-                Button("Clear Page") {
-                    viewModel.clearCurrentPageRegions()
+                    Spacer()
+
+                    Picker("Draw Mode", selection: $viewModel.activeTool) {
+                        ForEach(SyncEditRegionKind.allCases) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 420)
+
+                    Button("Clear Page") {
+                        viewModel.clearCurrentPageRegions()
+                    }
+                    .disabled(viewModel.currentPage?.regions.isEmpty ?? true)
                 }
-                .disabled(viewModel.currentPage?.regions.isEmpty ?? true)
+
+                Divider()
+
+                // File Name & Vault Location Bar
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.text")
+                            .foregroundColor(.secondary)
+                        Text("Note Name:")
+                            .font(.subheadline.weight(.medium))
+                        TextField(
+                            viewModel.defaultNoteName.isEmpty ? "Note title" : viewModel.defaultNoteName,
+                            text: $viewModel.customNoteName
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 200, maxWidth: 280)
+                        Text(".md")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+
+                    Divider()
+                        .frame(height: 18)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder")
+                            .foregroundColor(.secondary)
+                        Text("Vault Folder:")
+                            .font(.subheadline.weight(.medium))
+                        TextField(
+                            viewModel.defaultObsidianFolder.isEmpty ? "Vault root" : viewModel.defaultObsidianFolder,
+                            text: $viewModel.customObsidianFolder
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 200, maxWidth: 300)
+
+                        Button("Choose…") {
+                            viewModel.chooseObsidianDestinationFolder()
+                        }
+                    }
+
+                    if viewModel.customNoteName != viewModel.defaultNoteName
+                        || viewModel.customObsidianFolder != viewModel.defaultObsidianFolder {
+                        Button("Reset to Default") {
+                            viewModel.resetDestinationToDefault()
+                        }
+                        .font(.caption)
+                    }
+
+                    Spacer()
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
