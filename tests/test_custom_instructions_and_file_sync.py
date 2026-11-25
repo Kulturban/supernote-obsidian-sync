@@ -433,4 +433,26 @@ def test_sync_edit_mode_regions_mask_ocr_crop_images_and_reset_when_page_changes
     )
 
 
+def test_prepend_ocr_by_header_places_provider_at_top_of_note(
+    load_sync_module,
+) -> None:
+    module = load_sync_module(
+        {
+            "ocr_provider": "gemini",
+            "ocr_model": "gemini-4-hydrogen",
+            "local_ollama_model": "qwen3-vl:8b-instruct",
+        }
+    )
+
+    body = "## Page 1\n\nHello from Supernote\n"
+    with_gemini = module.prepend_ocr_by_header(body, "gemini")
+    assert with_gemini.startswith("OCR by: Google Gemini (gemini-4-hydrogen)\n\n## Page 1")
+
+    # Re-applying with a different provider replaces the top line without duplicating it
+    with_hybrid = module.prepend_ocr_by_header(with_gemini, "hybrid_marker_olmocr")
+    assert with_hybrid.startswith("OCR by: Hybrid Marker + Ollama (qwen3-vl:8b-instruct)\n\n## Page 1")
+    assert with_hybrid.count("OCR by:") == 1
+
+
+
 

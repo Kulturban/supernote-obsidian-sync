@@ -2088,7 +2088,12 @@ def parse_existing_markdown_note(md_file: Path) -> tuple[str, dict[int, str]]:
         return "", {}
 
     first_heading_line = heading_positions[0][0]
-    preamble = "\n".join(lines[:first_heading_line]).strip()
+    preamble_lines = [
+        line
+        for line in lines[:first_heading_line]
+        if not re.match(r"^OCR by:\s*.*$", line.strip(), flags=re.IGNORECASE)
+    ]
+    preamble = "\n".join(preamble_lines).strip()
     pages: dict[int, str] = {}
 
     for pos_index, (start_line, page_number) in enumerate(heading_positions):
@@ -4494,6 +4499,39 @@ def is_ocr_disabled(provider: str | None = None) -> bool:
     return selected in DISABLED_OCR_PROVIDERS
 
 
+OCR_BY_HEADER_LINE_PATTERN = re.compile(r"^OCR by:\s*.*$", re.IGNORECASE)
+
+
+def format_ocr_provider_header_label(provider: str | None = None) -> str:
+    selected = (provider if provider is not None else OCR_PROVIDER).strip().lower()
+    if is_ocr_disabled(selected):
+        return "None (PDF Only)"
+    if selected == "mistral":
+        return "Mistral Cloud OCR (mistral-ocr-latest)"
+    if selected == "gemini":
+        return f"Google Gemini ({resolve_cloud_ocr_model('gemini')})"
+    if selected == "claude":
+        return f"Anthropic Claude ({resolve_cloud_ocr_model('claude')})"
+    if selected == "openai":
+        return f"OpenAI ({resolve_cloud_ocr_model('openai')})"
+    if selected == "local_ollama":
+        return f"Local Ollama ({LOCAL_OLLAMA_MODEL})"
+    if selected == "hybrid_marker_olmocr":
+        return f"Hybrid Marker + Ollama ({LOCAL_OLLAMA_MODEL})"
+    return selected or "Unknown"
+
+
+def prepend_ocr_by_header(markdown_text: str, provider: str | None = None) -> str:
+    header_line = f"OCR by: {format_ocr_provider_header_label(provider)}"
+    lines = markdown_text.splitlines()
+    while lines and (not lines[0].strip() or OCR_BY_HEADER_LINE_PATTERN.match(lines[0].strip())):
+        lines.pop(0)
+    remaining = "\n".join(lines).strip()
+    if not remaining:
+        return f"{header_line}\n"
+    return f"{header_line}\n\n{remaining}\n"
+
+
 def build_no_ocr_markdown(note_file: Path, name: str, pdf_file: Path) -> str:
     attachment_path = (
         f"{ACTIVE_ATTACHMENT_FOLDER}/{name}/{pdf_file.name}"
@@ -4507,6 +4545,7 @@ def build_no_ocr_markdown(note_file: Path, name: str, pdf_file: Path) -> str:
         f'pdf_attachment: "{attachment_path}"\n'
         "ocr: false\n"
         "---\n\n"
+        f"OCR by: {format_ocr_provider_header_label('none')}\n\n"
         f"![[{pdf_file.name}]]\n"
     )
 
@@ -4707,7 +4746,8 @@ def process_note(note_file: Path) -> None:
 
                 progress_event("writing_markdown", note=str(note_file), note_name=name)
 
-                final_markdown = f"""{ocr_markdown}
+                ocr_markdown_with_header = prepend_ocr_by_header(ocr_markdown, OCR_PROVIDER).rstrip()
+                final_markdown = f"""{ocr_markdown_with_header}
 
 ---
 
