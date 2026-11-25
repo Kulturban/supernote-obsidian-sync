@@ -20,6 +20,8 @@ struct NoteFileMenuItem: Identifiable, Equatable {
     let path: String
     let relativeLabel: String
     let status: NoteFileSyncStatus
+    let savedEditRegionCount: Int
+    let hasCustomDestination: Bool
 
     var id: String { path }
 
@@ -40,14 +42,33 @@ struct NoteFileMenuItem: Identifiable, Equatable {
     }
 
     var menuTitle: String {
+        var tags: [String] = []
         switch status {
         case .new:
-            return "\(relativeLabel)  •  New"
+            tags.append("New")
         case .modified:
-            return "\(relativeLabel)  •  Modified"
+            tags.append("Modified")
         case .synced:
+            break
+        }
+        if savedEditRegionCount > 0 || hasCustomDestination {
+            tags.append("Edited")
+        }
+        if tags.isEmpty {
             return relativeLabel
         }
+        return "\(relativeLabel)  •  \(tags.joined(separator: " • "))"
+    }
+
+    var syncEditMenuLabel: String {
+        if savedEditRegionCount > 0 && hasCustomDestination {
+            return "Sync Edit Mode (\(savedEditRegionCount) region(s), custom path)…"
+        } else if savedEditRegionCount > 0 {
+            return "Sync Edit Mode (\(savedEditRegionCount) region(s) saved)…"
+        } else if hasCustomDestination {
+            return "Sync Edit Mode (custom name/folder)…"
+        }
+        return "Sync Edit Mode (Select Images / Ignore Areas)…"
     }
 }
 
@@ -265,7 +286,7 @@ struct MenuSetupStatusView: View {
                     SettingsWindowController.shared.showSetup()
                 }
             } label: {
-                Label("Sync Edit Mode (Select Images / Ignore Areas)…", systemImage: "crop")
+                Label(file.syncEditMenuLabel, systemImage: "crop")
             }
             .disabled(runner.isSyncing)
         } label: {
@@ -390,7 +411,9 @@ struct MenuSetupStatusView: View {
         return parts.isEmpty ? "notebook" : parts.joined(separator: "_")
     }
 
-    private func loadCustomDestinationOverrides(forNoteURL noteURL: URL) -> (customName: String?, customFolder: String?) {
+    private func loadCustomDestinationOverrides(
+        forNoteURL noteURL: URL
+    ) -> (customName: String?, customFolder: String?, regionCount: Int) {
         let resolvedPath = noteURL.resolvingSymlinksInPath().path
         let digest = SHA256.hash(data: Data(resolvedPath.utf8))
         let hexPrefix = digest.compactMap { String(format: "%02x", $0) }.joined().prefix(12)
@@ -405,14 +428,23 @@ struct MenuSetupStatusView: View {
         guard let data = try? Data(contentsOf: editRegionsURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
-            return (nil, nil)
+            return (nil, nil, 0)
         }
 
         let rawName = (json["custom_note_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawFolder = (json["custom_obsidian_folder"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var totalRegions = 0
+        if let pages = json["pages"] as? [[String: Any]] {
+            for page in pages {
+                if let regions = page["regions"] as? [[String: Any]] {
+                    totalRegions += regions.count
+                }
+            }
+        }
         return (
             (rawName?.isEmpty == false) ? rawName : nil,
-            (rawFolder?.isEmpty == false) ? rawFolder : nil
+            (rawFolder?.isEmpty == false) ? rawFolder : nil,
+            totalRegions
         )
     }
 
@@ -546,11 +578,14 @@ struct MenuSetupStatusView: View {
                 status = .new
             }
 
+            let editMeta = loadCustomDestinationOverrides(forNoteURL: resolvedURL)
             results.append(
                 NoteFileMenuItem(
                     path: resolvedPath,
                     relativeLabel: relativeLabel,
-                    status: status
+                    status: status,
+                    savedEditRegionCount: editMeta.regionCount,
+                    hasCustomDestination: editMeta.customName != nil || editMeta.customFolder != nil
                 )
             )
         }
@@ -1791,15 +1826,18 @@ struct SyncEditRegionItem: Codable, Identifiable, Equatable {
     var kind: SyncEditRegionKind
     /// Normalized 0...1000 coordinates: [ymin, xmin, ymax, xmax]
     var box_2d: [Int]
+    var caption: String?
 
     init(
         id: String = UUID().uuidString,
         kind: SyncEditRegionKind,
-        box_2d: [Int]
+        box_2d: [Int],
+        caption: String? = nil
     ) {
         self.id = id
         self.kind = kind
         self.box_2d = box_2d
+        self.caption = caption
     }
 
     var ymin: CGFloat { CGFloat(box_2d.count == 4 ? box_2d[0] : 0) }
@@ -1981,6 +2019,22 @@ final class SyncEditViewModel: ObservableObject {
             return
         }
         pages[pageIdx].regions[regIdx].box_2d = box2D
+    }
+
+    func updateRegionCaption(onPage pageNumber: Int, regionID: String, caption: String) {
+        guard let pageIdx = pages.firstIndex(where: { $0.page_number == pageNumber }),
+              let regIdx = pages[pageIdx].regions.firstIndex(where: { $0.id == regionID })
+        else {
+            return
+        }
+        let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        pages[pageIdx].regions[regIdx].caption = trimmed.isEmpty ? nil : trimmed
+    }
+
+    func undoLastRegionOnCurrentPage() {
+        guard let idx = currentPageIndex, !pages[idx].regions.isEmpty else { return }
+        pages[idx].regions.removeLast()
+        statusMessage = "Undid last region on Page \(pages[idx].page_number)."
     }
 
     func removeRegion(onPage pageNumber: Int, regionID: String) {
@@ -2569,27 +2623,47 @@ struct SyncEditWindowView: View {
                                 ScrollView {
                                     VStack(alignment: .leading, spacing: 6) {
                                         ForEach(Array(currentPage.regions.enumerated()), id: \.element.id) { idx, region in
-                                            HStack(spacing: 6) {
-                                                Circle()
-                                                    .fill(region.kind.color)
-                                                    .frame(width: 8, height: 8)
-                                                Text("#\(idx + 1) \(region.kind.shortLabel)")
-                                                    .font(.caption)
-                                                Spacer()
-                                                Button {
-                                                    viewModel.removeRegion(
-                                                        onPage: currentPage.page_number,
-                                                        regionID: region.id
-                                                    )
-                                                } label: {
-                                                    Image(systemName: "trash")
-                                                        .font(.caption)
-                                                        .foregroundColor(.secondary)
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack(spacing: 6) {
+                                                    Circle()
+                                                        .fill(region.kind.color)
+                                                        .frame(width: 8, height: 8)
+                                                    Text("#\(idx + 1) \(region.kind.shortLabel)")
+                                                        .font(.caption.weight(.medium))
+                                                    Spacer()
+                                                    Button {
+                                                        viewModel.removeRegion(
+                                                            onPage: currentPage.page_number,
+                                                            regionID: region.id
+                                                        )
+                                                    } label: {
+                                                        Image(systemName: "trash")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                    .buttonStyle(.plain)
                                                 }
-                                                .buttonStyle(.plain)
+
+                                                if region.kind == .image {
+                                                    TextField(
+                                                        "Optional caption…",
+                                                        text: Binding(
+                                                            get: { region.caption ?? "" },
+                                                            set: { newText in
+                                                                viewModel.updateRegionCaption(
+                                                                    onPage: currentPage.page_number,
+                                                                    regionID: region.id,
+                                                                    caption: newText
+                                                                )
+                                                            }
+                                                        )
+                                                    )
+                                                    .textFieldStyle(.roundedBorder)
+                                                    .font(.caption)
+                                                }
                                             }
                                             .padding(.horizontal, 8)
-                                            .padding(.vertical, 5)
+                                            .padding(.vertical, 6)
                                             .background(Color.secondary.opacity(0.08))
                                             .cornerRadius(6)
                                         }
@@ -2647,6 +2721,7 @@ struct SyncEditWindowView: View {
                     } label: {
                         Label("Previous Page", systemImage: "chevron.left")
                     }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
                     .disabled((viewModel.currentPageIndex ?? 0) <= 0)
 
                     Text("Page \(currentPage.page_number) of \(viewModel.pages.count)")
@@ -2660,7 +2735,14 @@ struct SyncEditWindowView: View {
                     } label: {
                         Label("Next Page", systemImage: "chevron.right")
                     }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
                     .disabled((viewModel.currentPageIndex ?? 0) + 1 >= viewModel.pages.count)
+
+                    Button("Undo") {
+                        viewModel.undoLastRegionOnCurrentPage()
+                    }
+                    .keyboardShortcut("z", modifiers: [.command])
+                    .disabled(currentPage.regions.isEmpty)
                 }
 
                 Spacer()

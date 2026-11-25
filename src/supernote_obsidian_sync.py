@@ -77,6 +77,8 @@ DEFAULT_CONFIG = {
     "local_ollama_unload_after_note": True,
     "local_ollama_preprocess_image": True,
     "local_ollama_skip_blank_pages": True,
+    "local_ollama_split_tall_pages": True,
+    "local_ollama_split_height_px": 1150,
     "hybrid_marker_command": "marker_single",
     "hybrid_marker_disable_multiprocessing": True,
     "hybrid_marker_layout_batch_size": 1,
@@ -406,6 +408,12 @@ LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS = positive_int_or_default(
 LOCAL_OLLAMA_UNLOAD_AFTER_NOTE = bool(config.get("local_ollama_unload_after_note", True))
 LOCAL_OLLAMA_PREPROCESS_IMAGE = bool(config.get("local_ollama_preprocess_image", True))
 LOCAL_OLLAMA_SKIP_BLANK_PAGES = bool(config.get("local_ollama_skip_blank_pages", True))
+LOCAL_OLLAMA_SPLIT_TALL_PAGES = bool(config.get("local_ollama_split_tall_pages", True))
+LOCAL_OLLAMA_SPLIT_HEIGHT_PX = positive_int_or_default(
+    config.get("local_ollama_split_height_px"), 1150
+)
+_BATCH_OLLAMA_UNLOAD_DEFERRED = False
+_BATCH_OLLAMA_USED = False
 HYBRID_MARKER_COMMAND = (
     str(config.get("hybrid_marker_command", "marker_single")).strip() or "marker_single"
 )
@@ -1302,13 +1310,15 @@ def normalize_edit_regions_list(raw_regions: object) -> list[dict]:
         if box is None:
             continue
         region_id = str(entry.get("id", "")).strip() or f"{kind}-{index}"
-        normalized.append(
-            {
-                "id": region_id,
-                "kind": kind,
-                "box_2d": [int(round(v)) for v in box],
-            }
-        )
+        caption = str(entry.get("caption", "")).strip()
+        item: dict[str, object] = {
+            "id": region_id,
+            "kind": kind,
+            "box_2d": [int(round(v)) for v in box],
+        }
+        if caption:
+            item["caption"] = caption
+        normalized.append(item)
     return normalized
 
 
@@ -1374,7 +1384,14 @@ def effective_page_hashes_with_edit_regions(
             effective_hashes.append(base_hash)
         else:
             canonical = json.dumps(
-                [{"kind": r["kind"], "box_2d": r["box_2d"]} for r in regions],
+                [
+                    {
+                        "kind": r["kind"],
+                        "box_2d": r["box_2d"],
+                        "caption": r.get("caption", ""),
+                    }
+                    for r in regions
+                ],
                 sort_keys=True,
                 separators=(",", ":"),
             )
@@ -1470,11 +1487,69 @@ def extract_manual_image_regions_for_page(
             visual_index = candidate_index
             saved_filenames.append(filename)
             if obsidian_image_folder:
-                embeds.append(f"![[{obsidian_image_folder}/extracted_visuals/{filename}]]")
+                embed_line = f"![[{obsidian_image_folder}/extracted_visuals/{filename}]]"
             else:
-                embeds.append(f"![[{filename}]]")
+                embed_line = f"![[{filename}]]"
+            caption = str(region.get("caption", "")).strip()
+            if caption:
+                embed_line = f"{embed_line}\n*{caption}*"
+            embeds.append(embed_line)
 
     return embeds, saved_filenames
+
+
+def insert_manual_images_by_vertical_position(
+    page_markdown: str,
+    image_regions: list[dict],
+    embeds: list[str],
+) -> str:
+    """
+    Insert manually selected Sync Edit Mode image embeds into `page_markdown` at
+    their approximate vertical reading position (based on each region's center Y
+    in 0..1000) instead of always appending them at the bottom of the page.
+    """
+    if not embeds:
+        return page_markdown
+
+    clean_md = page_markdown.strip()
+    if not clean_md:
+        return "\n\n".join(embeds)
+
+    sorted_regions = sorted(
+        [r for r in image_regions if r.get("kind") == "image"],
+        key=lambda r: (
+            r["box_2d"][0] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+            r["box_2d"][1] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+        ),
+    )
+    if len(sorted_regions) != len(embeds):
+        return append_extracted_visuals(clean_md, embeds)
+
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", clean_md) if p.strip()]
+    if not paragraphs:
+        return "\n\n".join(embeds)
+
+    # Map each image's vertical center (0.0 .. 1.0) to a slot index in 0..len(paragraphs)
+    buckets: dict[int, list[str]] = {}
+    for region, embed in zip(sorted_regions, embeds):
+        box = region.get("box_2d") or [1000, 0, 1000, 1000]
+        center_ratio = ((float(box[0]) + float(box[2])) / 2.0) / 1000.0
+        if center_ratio <= 0.14:
+            slot = 0
+        elif center_ratio >= 0.84:
+            slot = len(paragraphs)
+        else:
+            slot = max(0, min(len(paragraphs), int(round(center_ratio * len(paragraphs)))))
+        buckets.setdefault(slot, []).append(embed)
+
+    assembled: list[str] = []
+    for idx in range(len(paragraphs) + 1):
+        if idx in buckets:
+            assembled.extend(buckets[idx])
+        if idx < len(paragraphs):
+            assembled.append(paragraphs[idx])
+
+    return "\n\n".join(assembled).strip()
 
 
 def prepare_edit_preview_payload(
@@ -1840,6 +1915,99 @@ def preprocess_local_ollama_page_image_bytes(
         return page_image_bytes, (0, 0)
 
 
+def split_tall_page_image_into_strips(
+    page_image_bytes: bytes,
+    min_height_px: int | None = None,
+    white_threshold: int = 240,
+) -> list[bytes]:
+    """
+    100% local Pillow horizontal band-splitting for densely filled tall pages.
+    If the cropped page height exceeds `min_height_px`, finds the cleanest horizontal
+    whitespace gap near the middle (35%..65% of height) and splits into 2 strips
+    so small local VLMs (e.g. Qwen3-VL 8B) never drop lines at the bottom of dense pages.
+    """
+    if not LOCAL_OLLAMA_SPLIT_TALL_PAGES:
+        return [page_image_bytes]
+
+    threshold_h = LOCAL_OLLAMA_SPLIT_HEIGHT_PX if min_height_px is None else int(min_height_px)
+    if threshold_h <= 0:
+        return [page_image_bytes]
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return [page_image_bytes]
+
+    try:
+        with Image.open(io.BytesIO(page_image_bytes)) as raw_image:
+            rgb = raw_image.convert("RGB")
+            width, height = rgb.size
+            if height <= threshold_h or width < 64:
+                return [page_image_bytes]
+
+            gray = rgb.convert("L")
+            pixels = gray.load()
+            y_start = max(1, int(height * 0.35))
+            y_end = min(height - 2, int(height * 0.65))
+            if y_end <= y_start:
+                return [page_image_bytes]
+
+            # Sample every 2nd pixel across width for speed
+            best_y = (y_start + y_end) // 2
+            best_ink = width + 1
+            for y in range(y_start, y_end + 1):
+                ink = 0
+                for x in range(0, width, 2):
+                    if pixels[x, y] < white_threshold:
+                        ink += 1
+                if ink < best_ink:
+                    best_ink = ink
+                    best_y = y
+                    if ink == 0:
+                        break
+
+            # Require a reasonable split balance (each half >= 200px)
+            if best_y < 200 or (height - best_y) < 200:
+                return [page_image_bytes]
+
+            pad = 10
+            top_crop = rgb.crop((0, 0, width, min(height, best_y + pad)))
+            bottom_crop = rgb.crop((0, max(0, best_y - pad), width, height))
+
+            strips: list[bytes] = []
+            for crop in (top_crop, bottom_crop):
+                buf = io.BytesIO()
+                crop.save(buf, format="PNG", optimize=True)
+                strips.append(buf.getvalue())
+            return strips
+    except Exception:
+        return [page_image_bytes]
+
+
+def build_local_ollama_prompt_with_pdf_text_hint(
+    base_prompt: str,
+    embedded_pdf_text: str,
+) -> str:
+    """
+    When an annotated PDF already contains a digital text layer, supply it as a
+    100% local reference hint so the local VLM preserves printed terms/names
+    accurately while still transcribing all handwritten annotations on top.
+    """
+    cleaned = embedded_pdf_text.strip()
+    if len(cleaned) < 25:
+        return base_prompt
+    # Keep hint bounded so it never bloats local context
+    if len(cleaned) > 2500:
+        cleaned = cleaned[:2500] + "\n...[truncated]"
+    return (
+        f"{base_prompt}\n\n"
+        "Reference printed text extracted locally from the underlying PDF page "
+        "(use this to verify printed spelling/names, and also transcribe all handwritten "
+        "annotations/notes visible in the image):\n"
+        f"---\n{cleaned}\n---"
+    )
+
+
 def unload_local_ollama_model_via_api(model_name: str | None = None) -> bool:
     target_model = (model_name or LOCAL_OLLAMA_MODEL).strip()
     if not target_model:
@@ -1960,143 +2128,183 @@ def ollama_ocr_selected_pdf_pages(
                 img_w = processed_size[0] or pixmap.width
                 img_h = processed_size[1] or pixmap.height
 
-                encoded_image = base64.b64encode(processed_page_bytes).decode("ascii")
+                # Point 1: Extract embedded digital PDF text locally (0ms, 100% offline)
+                embedded_pdf_text = ""
+                try:
+                    extracted_text = page.get_text("text")
+                    if isinstance(extracted_text, str) and len(extracted_text.strip()) >= 25:
+                        embedded_pdf_text = extracted_text.strip()
+                except Exception:
+                    embedded_pdf_text = ""
+
+                # Point 4: Split densely filled tall pages into 2 horizontal strips
+                image_strips = split_tall_page_image_into_strips(processed_page_bytes)
+                if len(image_strips) > 1:
+                    log(
+                        f"Local Ollama OCR page {page_number}/{len(document)}: "
+                        f"splitting tall page ({img_w}x{img_h}) into {len(image_strips)} horizontal strips."
+                    )
+
                 use_qwen_chat = is_qwen3_vl_model(LOCAL_OLLAMA_MODEL)
+                base_prompt = resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL)
+                effective_prompt = (
+                    build_local_ollama_prompt_with_pdf_text_hint(base_prompt, embedded_pdf_text)
+                    if embedded_pdf_text and len(image_strips) == 1
+                    else base_prompt
+                )
                 ollama_options: dict[str, object] = {
                     "num_ctx": LOCAL_OLLAMA_NUM_CTX,
                     "num_predict": LOCAL_OLLAMA_NUM_PREDICT,
                     "repeat_penalty": LOCAL_OLLAMA_REPEAT_PENALTY,
                     "temperature": 0.0,
                 }
-                if use_qwen_chat:
-                    request_url = local_ollama_chat_url(LOCAL_OLLAMA_URL)
-                    payload = {
-                        "model": LOCAL_OLLAMA_MODEL,
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL),
-                                "images": [encoded_image],
-                            }
-                        ],
-                        "stream": False,
-                        "think": False,
-                        "options": ollama_options,
-                    }
-                else:
-                    request_url = LOCAL_OLLAMA_URL
-                    payload = {
-                        "model": LOCAL_OLLAMA_MODEL,
-                        "prompt": resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL),
-                        "stream": False,
-                        "images": [encoded_image],
-                        "options": ollama_options,
-                    }
 
-                page_started = time.monotonic()
-                try:
-                    response = requests.post(
-                        request_url,
-                        headers={"Connection": "close"},
-                        json=payload,
-                        timeout=(10, LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS),
-                    )
-                except requests.Timeout as exc:
-                    raise RuntimeError(
-                        f"Ollama timed out after {LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS}s "
-                        f"on page {page_number} (model='{LOCAL_OLLAMA_MODEL}')."
-                    ) from exc
-                except requests.ConnectionError as exc:
-                    raise RuntimeError(
-                        f"Could not connect to Ollama at {request_url}. "
-                        "Start Ollama, then ensure the model is installed with: "
-                        f"ollama pull {LOCAL_OLLAMA_MODEL}"
-                    ) from exc
-                except requests.RequestException as exc:
-                    raise RuntimeError(
-                        f"Ollama request failed for page {page_number}: {exc}"
-                    ) from exc
-                page_elapsed = time.monotonic() - page_started
+                strip_outputs: list[str] = []
+                for strip_index, strip_bytes in enumerate(image_strips, start=1):
+                    encoded_image = base64.b64encode(strip_bytes).decode("ascii")
+                    strip_prompt = effective_prompt
+                    if len(image_strips) > 1 and embedded_pdf_text:
+                        strip_prompt = build_local_ollama_prompt_with_pdf_text_hint(
+                            base_prompt, embedded_pdf_text
+                        )
 
-                if not response.ok:
-                    detail = response.text.strip()
-                    lower_detail = detail.lower()
-                    if response.status_code == 400 and "context" in lower_detail:
+                    if use_qwen_chat:
+                        request_url = local_ollama_chat_url(LOCAL_OLLAMA_URL)
+                        payload = {
+                            "model": LOCAL_OLLAMA_MODEL,
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": strip_prompt,
+                                    "images": [encoded_image],
+                                }
+                            ],
+                            "stream": False,
+                            "think": False,
+                            "options": ollama_options,
+                        }
+                    else:
+                        request_url = LOCAL_OLLAMA_URL
+                        payload = {
+                            "model": LOCAL_OLLAMA_MODEL,
+                            "prompt": strip_prompt,
+                            "stream": False,
+                            "images": [encoded_image],
+                            "options": ollama_options,
+                        }
+
+                    page_started = time.monotonic()
+                    try:
+                        response = requests.post(
+                            request_url,
+                            headers={"Connection": "close"},
+                            json=payload,
+                            timeout=(10, LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS),
+                        )
+                    except requests.Timeout as exc:
                         raise RuntimeError(
-                            f"Ollama context overflow on page {page_number}: {detail}. "
-                            "Increase local_ollama_num_ctx."
-                        )
-                    if response.status_code == 404 or (
-                        "model" in lower_detail
-                        and any(
-                            message in lower_detail
-                            for message in ("not found", "unavailable", "does not exist", "unknown")
-                        )
-                    ):
+                            f"Ollama timed out after {LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS}s "
+                            f"on page {page_number} (model='{LOCAL_OLLAMA_MODEL}')."
+                        ) from exc
+                    except requests.ConnectionError as exc:
                         raise RuntimeError(
-                            f"Ollama model '{LOCAL_OLLAMA_MODEL}' is missing or unavailable. "
-                            f"Run: ollama pull {LOCAL_OLLAMA_MODEL}"
-                        )
-                    raise RuntimeError(
-                        f"Ollama returned HTTP {response.status_code} for page {page_number}: {detail}"
-                    )
-
-                try:
-                    response_data = response.json()
-                except ValueError as exc:
-                    raise RuntimeError(
-                        f"Ollama returned invalid JSON for page {page_number}: {response.text}"
-                    ) from exc
-
-                prompt_eval_count = response_data.get("prompt_eval_count")
-                eval_count = response_data.get("eval_count")
-                done_reason = response_data.get("done_reason")
-                log(
-                    f"Ollama OCR page {page_number}/{len(document)} finished in {page_elapsed:.1f}s "
-                    f"(model={LOCAL_OLLAMA_MODEL}, prompt_eval_count={prompt_eval_count}, "
-                    f"eval_count={eval_count}, done_reason={done_reason}, "
-                    f"image={img_w}x{img_h} [orig={pixmap.width}x{pixmap.height}])"
-                )
-
-                message_obj = response_data.get("message") if use_qwen_chat else None
-                if use_qwen_chat:
-                    page_markdown = (
-                        message_obj.get("content")
-                        if isinstance(message_obj, dict)
-                        else response_data.get("response")
-                    )
-                else:
-                    page_markdown = response_data.get("response")
-
-                if not isinstance(page_markdown, str):
-                    raise RuntimeError(
-                        f"Ollama did not return OCR text for page {page_number}: "
-                        f"{json.dumps(response_data)}"
-                    )
-
-                cleaned_markdown = strip_thinking_blocks(page_markdown)
-                if not cleaned_markdown:
-                    thinking_text = (
-                        message_obj.get("thinking")
-                        if isinstance(message_obj, dict)
-                        else response_data.get("thinking")
-                    )
-                    has_thinking = isinstance(thinking_text, str) and bool(thinking_text.strip())
-                    eval_count_int = eval_count if isinstance(eval_count, int) else 0
-                    hit_length = str(done_reason or "").strip().lower() == "length"
-                    if eval_count_int > 0 or has_thinking or hit_length:
-                        suggestion = (
-                            " Use 'qwen3-vl:8b-instruct' instead of 'qwen3-vl:8b' to avoid thinking-only output."
-                            if is_qwen3_vl_thinking_model(LOCAL_OLLAMA_MODEL)
-                            else " Use a non-thinking instruct model or increase local_ollama_num_predict."
-                        )
+                            f"Could not connect to Ollama at {request_url}. "
+                            "Start Ollama, then ensure the model is installed with: "
+                            f"ollama pull {LOCAL_OLLAMA_MODEL}"
+                        ) from exc
+                    except requests.RequestException as exc:
                         raise RuntimeError(
-                            f"Ollama returned empty OCR content on page {page_number} after generating "
-                            f"{eval_count_int} token(s) (done_reason={done_reason}, model='{LOCAL_OLLAMA_MODEL}'). "
-                            f"The model spent its output tokens in thinking mode.{suggestion}"
+                            f"Ollama request failed for page {page_number}: {exc}"
+                        ) from exc
+                    page_elapsed = time.monotonic() - page_started
+
+                    if not response.ok:
+                        detail = response.text.strip()
+                        lower_detail = detail.lower()
+                        if response.status_code == 400 and "context" in lower_detail:
+                            raise RuntimeError(
+                                f"Ollama context overflow on page {page_number}: {detail}. "
+                                "Increase local_ollama_num_ctx."
+                            )
+                        if response.status_code == 404 or (
+                            "model" in lower_detail
+                            and any(
+                                message in lower_detail
+                                for message in ("not found", "unavailable", "does not exist", "unknown")
+                            )
+                        ):
+                            raise RuntimeError(
+                                f"Ollama model '{LOCAL_OLLAMA_MODEL}' is missing or unavailable. "
+                                f"Run: ollama pull {LOCAL_OLLAMA_MODEL}"
+                            )
+                        raise RuntimeError(
+                            f"Ollama returned HTTP {response.status_code} for page {page_number}: {detail}"
                         )
 
-                page_transcriptions[page_number] = cleaned_markdown
+                    try:
+                        response_data = response.json()
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"Ollama returned invalid JSON for page {page_number}: {response.text}"
+                        ) from exc
+
+                    prompt_eval_count = response_data.get("prompt_eval_count")
+                    eval_count = response_data.get("eval_count")
+                    done_reason = response_data.get("done_reason")
+                    strip_tag = (
+                        f" strip {strip_index}/{len(image_strips)}"
+                        if len(image_strips) > 1
+                        else ""
+                    )
+                    log(
+                        f"Ollama OCR page {page_number}/{len(document)}{strip_tag} finished in {page_elapsed:.1f}s "
+                        f"(model={LOCAL_OLLAMA_MODEL}, prompt_eval_count={prompt_eval_count}, "
+                        f"eval_count={eval_count}, done_reason={done_reason}, "
+                        f"image={img_w}x{img_h} [orig={pixmap.width}x{pixmap.height}])"
+                    )
+
+                    message_obj = response_data.get("message") if use_qwen_chat else None
+                    if use_qwen_chat:
+                        page_markdown = (
+                            message_obj.get("content")
+                            if isinstance(message_obj, dict)
+                            else response_data.get("response")
+                        )
+                    else:
+                        page_markdown = response_data.get("response")
+
+                    if not isinstance(page_markdown, str):
+                        raise RuntimeError(
+                            f"Ollama did not return OCR text for page {page_number}: "
+                            f"{json.dumps(response_data)}"
+                        )
+
+                    cleaned_markdown = strip_thinking_blocks(page_markdown)
+                    if not cleaned_markdown:
+                        thinking_text = (
+                            message_obj.get("thinking")
+                            if isinstance(message_obj, dict)
+                            else response_data.get("thinking")
+                        )
+                        has_thinking = isinstance(thinking_text, str) and bool(thinking_text.strip())
+                        eval_count_int = eval_count if isinstance(eval_count, int) else 0
+                        hit_length = str(done_reason or "").strip().lower() == "length"
+                        if eval_count_int > 0 or has_thinking or hit_length:
+                            suggestion = (
+                                " Use 'qwen3-vl:8b-instruct' instead of 'qwen3-vl:8b' to avoid thinking-only output."
+                                if is_qwen3_vl_thinking_model(LOCAL_OLLAMA_MODEL)
+                                else " Use a non-thinking instruct model or increase local_ollama_num_predict."
+                            )
+                            raise RuntimeError(
+                                f"Ollama returned empty OCR content on page {page_number} after generating "
+                                f"{eval_count_int} token(s) (done_reason={done_reason}, model='{LOCAL_OLLAMA_MODEL}'). "
+                                f"The model spent its output tokens in thinking mode.{suggestion}"
+                            )
+
+                    if cleaned_markdown:
+                        strip_outputs.append(cleaned_markdown)
+
+                page_transcriptions[page_number] = "\n\n".join(strip_outputs).strip()
     finally:
         document.close()
 
@@ -2302,8 +2510,9 @@ def apply_manual_edit_images_for_changed_pages(
             )
             if embeds:
                 total_manual_images += len(embeds)
-                page_transcriptions[page_number - 1] = append_extracted_visuals(
+                page_transcriptions[page_number - 1] = insert_manual_images_by_vertical_position(
                     page_transcriptions[page_number - 1],
+                    regions,
                     embeds,
                 )
     finally:
@@ -4359,7 +4568,7 @@ def cloud_vlm_ocr_selected_pdf_pages(
                     obsidian_image_folder,
                 )
                 page_markdown = (
-                    append_extracted_visuals(cleaned_md, manual_embeds)
+                    insert_manual_images_by_vertical_position(cleaned_md, page_regions, manual_embeds)
                     if manual_embeds
                     else cleaned_md
                 )
@@ -4835,7 +5044,10 @@ def process_note(note_file: Path) -> None:
 
     finally:
         if started_local_ollama_ocr:
-            unload_local_ollama_model_after_note()
+            if _BATCH_OLLAMA_UNLOAD_DEFERRED and OCR_PROVIDER == "local_ollama":
+                globals()["_BATCH_OLLAMA_USED"] = True
+            else:
+                unload_local_ollama_model_after_note()
 
     log(f"Done: {md_file}")
 
@@ -5026,24 +5238,34 @@ def scan_once(
     """
     Scan all configured Supernote notebooks (or a single selected folder / file) once.
     """
+    global _BATCH_OLLAMA_UNLOAD_DEFERRED, _BATCH_OLLAMA_USED
     selected_notebooks = select_notebooks(folder_name)
     total_matched_files = 0
-    for index, notebook in enumerate(selected_notebooks, start=1):
-        use_notebook(notebook)
-        notebook_name = ACTIVE_NOTEBOOK.get("name", "Unnamed notebook")
-        log(f"Scanning notebook: {notebook_name}")
-        progress_event(
-            "scanning",
-            notebook=notebook_name,
-            notebook_index=index,
-            notebook_count=len(selected_notebooks),
-        )
-        if note_file_filter and str(note_file_filter).strip():
-            matched = scan_active_notebook_once(note_file_filter=note_file_filter)
-        else:
-            matched = scan_active_notebook_once()
-        if isinstance(matched, int):
-            total_matched_files += matched
+    _BATCH_OLLAMA_UNLOAD_DEFERRED = True
+    _BATCH_OLLAMA_USED = False
+    try:
+        for index, notebook in enumerate(selected_notebooks, start=1):
+            use_notebook(notebook)
+            notebook_name = ACTIVE_NOTEBOOK.get("name", "Unnamed notebook")
+            log(f"Scanning notebook: {notebook_name}")
+            progress_event(
+                "scanning",
+                notebook=notebook_name,
+                notebook_index=index,
+                notebook_count=len(selected_notebooks),
+            )
+            if note_file_filter and str(note_file_filter).strip():
+                matched = scan_active_notebook_once(note_file_filter=note_file_filter)
+            else:
+                matched = scan_active_notebook_once()
+            if isinstance(matched, int):
+                total_matched_files += matched
+    finally:
+        was_used = _BATCH_OLLAMA_USED
+        _BATCH_OLLAMA_UNLOAD_DEFERRED = False
+        _BATCH_OLLAMA_USED = False
+        if was_used:
+            unload_local_ollama_model_after_note()
 
     if note_file_filter and str(note_file_filter).strip() and total_matched_files == 0:
         raise SystemExit(f"❌ Note file not found: '{str(note_file_filter).strip()}'")

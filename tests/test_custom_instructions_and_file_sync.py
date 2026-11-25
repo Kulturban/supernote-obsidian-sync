@@ -523,6 +523,52 @@ def test_local_ollama_preprocessing_trims_whitespace_and_skips_blank_pages(
     assert http_calls[0]["json"]["options"]["temperature"] == 0.0
 
 
+def test_vertical_image_placement_tall_page_split_and_pdf_text_hint(
+    load_sync_module,
+) -> None:
+    from PIL import Image
+    import io
+
+    module = load_sync_module()
+
+    # 1. Vertical image placement puts top image before text, middle image between paragraphs
+    md = "First paragraph\n\nSecond paragraph\n\nThird paragraph"
+    regions = [
+        {"id": "img-top", "kind": "image", "box_2d": [20, 100, 120, 400], "caption": "Top Sketch"},
+        {"id": "img-mid", "kind": "image", "box_2d": [450, 100, 550, 400], "caption": "Middle Diagram"},
+    ]
+    embeds = [
+        "![[top.jpeg]]\n*Top Sketch*",
+        "![[mid.jpeg]]\n*Middle Diagram*",
+    ]
+    placed = module.insert_manual_images_by_vertical_position(md, regions, embeds)
+    assert placed.index("![[top.jpeg]]") < placed.index("First paragraph")
+    assert placed.index("First paragraph") < placed.index("![[mid.jpeg]]") < placed.index("Third paragraph")
+
+    # 2. Tall densely written page splits into 2 strips at a clean whitespace gap
+    tall = Image.new("RGB", (400, 1400), (255, 255, 255))
+    # Draw ink bands on top half (100..620) and bottom half (740..1300), leaving clean gap around y=680
+    for y in range(100, 620, 20):
+        for x in range(40, 360):
+            tall.putpixel((x, y), (20, 20, 20))
+    for y in range(740, 1300, 20):
+        for x in range(40, 360):
+            tall.putpixel((x, y), (20, 20, 20))
+    buf = io.BytesIO()
+    tall.save(buf, format="PNG")
+    strips = module.split_tall_page_image_into_strips(buf.getvalue(), min_height_px=1100)
+    assert len(strips) == 2
+
+    # 3. Embedded PDF text hint is appended locally when printed text is present
+    hinted = module.build_local_ollama_prompt_with_pdf_text_hint(
+        "Base prompt",
+        "Vorlesung Psychomotorik — Kapitel 4: Gleichgewicht und Wahrnehmung",
+    )
+    assert "Reference printed text extracted locally" in hinted
+    assert "Psychomotorik" in hinted
+
+
+
 
 
 
