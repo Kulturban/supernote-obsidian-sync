@@ -450,7 +450,7 @@ def test_prepend_ocr_by_header_places_provider_at_top_of_note(
 
     # Re-applying with a different provider replaces the top line without duplicating it
     with_hybrid = module.prepend_ocr_by_header(with_gemini, "hybrid_marker_olmocr")
-    assert with_hybrid.startswith("OCR by: Hybrid Marker + Ollama (qwen3-vl:8b-instruct)\n\n## Page 1")
+    assert with_hybrid.startswith("OCR by: Local Ollama + Visuals (qwen3-vl:8b-instruct)\n\n## Page 1")
     assert with_hybrid.count("OCR by:") == 1
 
 

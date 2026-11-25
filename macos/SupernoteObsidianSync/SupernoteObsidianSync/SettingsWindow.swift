@@ -197,9 +197,9 @@ enum OCRProvider: String, CaseIterable, Identifiable {
         case .openai:
             return "OpenAI"
         case .localOllama:
-            return "Local Ollama"
+            return "Local Ollama (Text Only)"
         case .hybridMarkerOlmocr:
-            return "Hybrid Marker + Ollama — Experimental"
+            return "Local Ollama + Visuals (Marker & Sync Edit)"
         case .none:
             return "No OCR (PDF Embed Only)"
         }
@@ -2996,14 +2996,12 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     providerExplanation(
                         [
-                            "Experimental advanced mode.",
-                            "Uses Ollama for local OCR (with sequential RAM unload before Marker on 16 GB Macs).",
-                            "Uses Marker to extract layout, visuals, tables, and diagrams (plus Qwen3-VL sketch fallback when Marker finds none).",
-                            "Best for visual notes with drawings or structure.",
-                            "Hardest to install.",
-                            "marker_single may need an absolute path."
-                        ],
-                        color: .orange
+                            "Full local OCR + visual extraction on this Mac (100% private, zero cloud uploads).",
+                            "Uses Ollama with automatic whitespace cropping, contrast boost, tall-page splitting, and local PDF text reference.",
+                            "Extracts sketches and diagrams via Marker + Qwen3-VL fallback, or uses your exact manual regions from Sync Edit Mode.",
+                            "Unloads Ollama automatically before Marker runs to stay comfortable on 16 GB Macs.",
+                            "Requires Ollama and Marker (marker_single; an absolute path is recommended)."
+                        ]
                     )
 
                     SettingField(title: "Ollama URL", text: $model.localOllamaURL)
@@ -3015,11 +3013,11 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                     SettingField(title: "Marker command", text: $model.hybridMarkerCommand)
 
-                    Text("Experimental. Requires Marker/marker_single. If Supsidian app or LaunchAgent cannot find marker_single, use an absolute path.")
+                    Text("Requires Marker/marker_single. If Supsidian app or LaunchAgent cannot find marker_single, use an absolute path.")
                         .font(.footnote)
-                        .foregroundColor(.orange)
+                        .foregroundColor(.secondary)
 
-                    Text("Hybrid Marker uses a low-memory profile by default for 16 GB Macs.")
+                    Text("Uses a low-memory Marker profile by default for 16 GB Macs. On pages configured in Sync Edit Mode, Marker is skipped automatically in favor of your manual regions.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
 
@@ -3374,7 +3372,7 @@ struct SettingsView: View {
                 .font(.footnote)
                 .foregroundColor(.secondary)
 
-                Text("If Supsidian cannot find marker_single, an absolute path is safer than just marker_single. Marker is experimental and optional; Local Ollama mode works without Marker.")
+                Text("If Supsidian cannot find marker_single, an absolute path is safer than just marker_single. Marker is optional; Local Ollama (Text Only) and Sync Edit Mode work without Marker.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

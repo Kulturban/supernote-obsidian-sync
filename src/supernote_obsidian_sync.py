@@ -4798,7 +4798,7 @@ def format_ocr_provider_header_label(provider: str | None = None) -> str:
     if selected == "local_ollama":
         return f"Local Ollama ({LOCAL_OLLAMA_MODEL})"
     if selected == "hybrid_marker_olmocr":
-        return f"Hybrid Marker + Ollama ({LOCAL_OLLAMA_MODEL})"
+        return f"Local Ollama + Visuals ({LOCAL_OLLAMA_MODEL})"
     return selected or "Unknown"
 
 
