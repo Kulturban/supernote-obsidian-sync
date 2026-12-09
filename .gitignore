@@ -1,16 +1,35 @@
-
+# Python environments, caches & build artifacts
 .venv/
+.venv*/
 __pycache__/
-.DS_Store
-
-local/
-*.log
-*.err
-
+*.pyc
+.pytest_cache/
+*.egg-info/
+src/*.egg-info/
 build/
 dist/
 *.spec
-*.egg-info/
-src/*.egg-info/
+
+# macOS & Xcode user/workspace state
+.DS_Store
+**/.DS_Store
 *.xcuserstate
+xcuserdata/
+**/xcuserdata/
+
+# Secrets, local configuration & runtime state
+.env
+.env.*
+config.json
+processed_*.json
+page_cache/
+local/
 local_ocr_test_output/
+
+# Logs & temporary note exports
+*.log
+*.err
+last-output.txt
+*.note
+*.pdf
+*.mark

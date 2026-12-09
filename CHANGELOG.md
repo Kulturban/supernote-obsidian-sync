@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.15.0
+
+### macOS App Redesign
+- **Menu Bar Popover:** Replaced nested 4-level cascading menus with a native macOS popover featuring a live sync status header, persistent **Checked HH:mm** refresh timestamp row with secondary **Refresh** button, cross-folder **multi-select** checkboxes with tri-state folder controls, per-file **New** / **Modified** badges and content-based `.note` page-count estimates (`note-layer-sha256-v1`), sequential cross-folder batch syncing (`--once --file ... --file ...`), and high-contrast Light/Dark vibrancy.
+- **Native System-Settings Window:** Rebuilt Settings with a translucent sidebar, 5 consolidated tabs (**General**, **Folders**, **OCR**, **Advanced**, **About & Diagnostics**), an auto-hiding **Setup** checklist with clickable sidebar status popover, progressive disclosure for advanced options, visual path chips with Reveal in Finder, non-disruptive auto-save, and SF Symbols throughout.
+- **Sync Edit Mode Studio:** Redesigned Sync Edit Mode with a unified toolbar (clickable filename and destination-folder popovers + zoom controls `−`, `Fit` / `%`, `+` keeping normalized `0...1000` coordinates exact), collapsible page/region sidebar, elevated paper canvas with crisp `1.5 pt` region overlays and hover delete/resize handles, a floating `.regularMaterial` tool capsule (**Image Region**, **Ignore OCR**, **Undo**, **Clear Page**), **Save Regions** / **Save & Sync (`⌘↩`)** action bar, and an informational notice when `mistral` or `none` is active.
+
+### Multi-Vault Support & Folder Controls
+- Clarified **General → Default Obsidian Vault** as the default for new folder mappings and relative paths while letting individual folders in **Settings → Folders** target subfolders of the Default Vault or any folder in another Obsidian vault (automatic `.obsidian` upward vault-root discovery, per-vault attachment/Wiki-Link resolution, and full backward compatibility with relative `config.json` paths).
+- Strictly constrained per-file destination overrides in **Sync Edit Mode Studio** (`custom_obsidian_folder`) to the configured vault (or its subfolders) and ensured changing a previously synced note's destination folder re-syncs cleanly without deleting earlier files.
+
+### OCR Engine, Blank-Page Detection & Model Advisor
+- **Template-aware local blank-page detection** across **Local Ollama**, **Local Ollama + Visuals**, and **Cloud VLM** providers: inspects `.note` foreground stroke layers (`BGLAYER` hidden) via `supernotelib` so empty ruled/grid/custom template pages are skipped locally without sending them to any model.
+- Upgraded default local Ollama model to `qwen3.5:9b` (`num_ctx: 16384`, `"think": false`) with optional `gemma4:12b` repetition-loop fallback, in-memory Pillow cropping/contrast preprocessing, local PDF text hints, horizontal strip splitting for tall pages, batch Ollama unloading, and **Local Ollama + Visuals** promoted out of experimental.
+- Added **Local Model Advisor (`Which model fits my Mac?`)**: detects real Mac memory and Apple Silicon / Intel architecture, recommends verified native-vision Ollama tags across 8 GB / 16 GB / 24–32 GB / 64+ GB classes, checks locally installed Ollama models, and offers one-click `Use Model` / `Use & Pull`.
+- Aligned provider capability tags factually across all providers, fixed local Ollama page-cache invalidation when **Custom OCR Instructions** change, removed the unsupported `document_annotation_prompt` payload from Mistral `/v1/ocr`, hid free-form prompt editors for `mistral`/`none`, and separated active vs. selected instruction tab indicators.
+- Added **annotated PDF (`.pdf` + `.pdf.mark`)** sync support with configurable page selection and ink color modes, plus `OCR by: <Provider>` note headers.
+
+### In-App GitHub Updater & Security
+- Added interactive **Check for Updates** window (accessible from both the menu bar popover and **Settings → About & Diagnostics**) with numeric SemVer comparison, CLI `--version` drift check, mandatory `SHA256SUMS.txt` verification, strict GitHub release URL/redirect allowlisting, bundle ID verification prior to quarantine removal, backend-aware upgrades (Homebrew formula-lag check, `.venv` tarball upgrade, clean Git checkout guard), and atomic app swap with `codesign --verify` rollback.
+
 ## v0.13.5
 
 - Renamed the **OCR & Tasks** settings section to **OCR** and generalized task conversion into tabbed **Custom OCR Instructions** (with **+ New Instruction**, **Load…**, **Save…**, **Active** toggle, and **Remove**) applied across all OCR providers.

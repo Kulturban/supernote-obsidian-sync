@@ -604,10 +604,10 @@ def test_hybrid_uses_obsidian_embed_for_copied_visual(
     markdown = module.hybrid_marker_olmocr_pdf(
         tmp_path / "note.pdf",
         tmp_path / "attachments" / "LocalOCR-Test",
-        "Attachments/Supernote/Psychomotorik/LocalOCR-Test",
+        "Attachments/Supernote/StudyNotes/LocalOCR-Test",
     )
 
-    embed = "![[Attachments/Supernote/Psychomotorik/LocalOCR-Test/extracted_visuals/page-001-visual-001.jpeg]]"
+    embed = "![[Attachments/Supernote/StudyNotes/LocalOCR-Test/extracted_visuals/page-001-visual-001.jpeg]]"
     assert embed in markdown
     assert "![](extracted_visuals/" not in markdown
     assert markdown.index(embed) < markdown.index("List")
@@ -881,13 +881,13 @@ def test_scan_once_with_folder_option_scans_only_selected_notebook(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    module = load_sync_module()
+    module = load_sync_module({"open_requires_obsidian_running": False})
     notebooks = [
         {
-            "name": "Psychomotorik",
+            "name": "StudyNotes",
             "source_dir": str(tmp_path / "source_a"),
-            "obsidian_note_folder": "Psychomotorik",
-            "attachment_folder": "Attachments/Psychomotorik",
+            "obsidian_note_folder": "StudyNotes",
+            "attachment_folder": "Attachments/StudyNotes",
             "state_file": "processed_a.json",
         },
         {

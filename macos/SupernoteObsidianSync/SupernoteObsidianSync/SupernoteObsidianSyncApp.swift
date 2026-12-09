@@ -22,6 +22,9 @@ struct NoteFileMenuItem: Identifiable, Equatable {
     let status: NoteFileSyncStatus
     let savedEditRegionCount: Int
     let hasCustomDestination: Bool
+    var totalPages: Int? = nil
+    var pagesToSync: Int? = nil
+    var isPageCountApproximate: Bool = false
 
     var id: String { path }
 
@@ -31,14 +34,25 @@ struct NoteFileMenuItem: Identifiable, Equatable {
     }
 
     var systemImageName: String {
-        switch status {
-        case .new:
-            return isPDF ? "doc.richtext.fill" : "doc.badge.plus"
-        case .modified:
-            return "pencil.circle.fill"
-        case .synced:
-            return isPDF ? "doc.richtext" : "doc.text"
+        isPDF ? "doc.richtext" : "doc.text"
+    }
+
+    var pageStatusText: String? {
+        guard let targetPages = pagesToSync ?? totalPages, targetPages > 0 else {
+            return nil
         }
+        let unit = targetPages == 1 ? "page" : "pages"
+        if status == .modified,
+           let totalPages,
+           totalPages > 0,
+           targetPages < totalPages,
+           !isPageCountApproximate {
+            return "\(targetPages) of \(totalPages) pages"
+        }
+        if status == .modified && isPageCountApproximate {
+            return "up to \(targetPages) \(unit)"
+        }
+        return "\(targetPages) \(unit)"
     }
 
     var menuTitle: String {
@@ -453,47 +467,17 @@ struct MenuSetupStatusView: View {
         sourceRootURL: URL,
         notebook: NotebookConfig
     ) -> Bool {
-        let rawVault = model.vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawVault.isEmpty else {
+        let overrides = loadCustomDestinationOverrides(forNoteURL: noteURL)
+        guard let mdURL = VaultPathResolver.resolveMarkdownURL(
+            noteURL: noteURL,
+            sourceRootURL: sourceRootURL,
+            notebookFolder: notebook.obsidian_note_folder,
+            customNoteName: overrides.customName,
+            customFolder: overrides.customFolder,
+            defaultVaultDir: model.vaultDir
+        ) else {
             return false
         }
-
-        let vaultURL = URL(fileURLWithPath: (rawVault as NSString).expandingTildeInPath).resolvingSymlinksInPath()
-        let overrides = loadCustomDestinationOverrides(forNoteURL: noteURL)
-        let rawName: String
-        if let customName = overrides.customName {
-            rawName = customName
-        } else {
-            let folderName = noteURL.deletingLastPathComponent().lastPathComponent
-            let rawFilename = noteURL.lastPathComponent
-            let fileStem: String
-            if rawFilename.lowercased().hasSuffix(".pdf.mark") {
-                let pdfName = String(rawFilename.dropLast(5))
-                fileStem = (pdfName as NSString).deletingPathExtension
-            } else {
-                fileStem = noteURL.deletingPathExtension().lastPathComponent
-            }
-            if folderName == sourceRootURL.lastPathComponent {
-                rawName = fileStem
-            } else {
-                rawName = "\(folderName) - \(fileStem)"
-            }
-        }
-
-        let forbidden = CharacterSet(charactersIn: "\\/:*?\"<>|")
-        let cleanedScalars = rawName.unicodeScalars.filter { !forbidden.contains($0) }
-        var safeStem = String(String.UnicodeScalarView(cleanedScalars))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if safeStem.lowercased().hasSuffix(".md") {
-            safeStem = String(safeStem.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let finalStem = safeStem.isEmpty ? "Untitled Supernote" : safeStem
-
-        let noteFolder = (overrides.customFolder ?? notebook.obsidian_note_folder)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let mdURL = noteFolder.isEmpty
-            ? vaultURL.appendingPathComponent("\(finalStem).md")
-            : vaultURL.appendingPathComponent(noteFolder).appendingPathComponent("\(finalStem).md")
         return FileManager.default.fileExists(atPath: mdURL.path)
     }
 
@@ -605,39 +589,7 @@ struct SupernoteObsidianSyncApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuSetupStatusView()
-
-            Button("Settings…") {
-                SettingsWindowController.shared.show()
-            }
-
-            Divider()
-
-            Button("Check for Updates…") {
-                if let url = URL(string: "https://github.com/Kulturban/supernote-obsidian-sync/releases") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-
-            Divider()
-
-            Button("Status") {
-                CommandRunner.shared.runAndShow(["--status"], title: "Status")
-            }
-
-            Button("Diagnose") {
-                CommandRunner.shared.runAndShow(["--diagnose"], title: "Diagnostics")
-            }
-
-            Button("Log") {
-                CommandRunner.shared.runSilently(["--open-log"], title: "Open Log")
-            }
-
-            Divider()
-
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
-            }
+            MenuBarPopoverView()
         } label: {
             if runner.isSyncing {
                 if let fraction = runner.syncFractionCompleted {
@@ -651,6 +603,7 @@ struct SupernoteObsidianSyncApp: App {
                 Label("Supsidian", systemImage: "long.text.page.and.pencil")
             }
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -661,17 +614,19 @@ final class CommandRunner: ObservableObject {
     @Published var isSyncing = false
     @Published var isRefreshingFiles = false
     @Published var fileListRefreshToken = UUID()
+    @Published var lastSupernoteRefreshAt: Date? = nil
     @Published var syncFractionCompleted: Double? = nil
     @Published var syncStageSummary = ""
     @Published var syncContextSummary = ""
     @Published var lastSyncSummary = ""
     @Published var lastSyncFailed = false
 
+    private static let lastSupernoteRefreshAtKey = "supsidian.lastSupernoteRefreshAt"
     private var lastSyncTitle = "Sync Now"
     private var lastSyncText = ""
     private var windowControllers: [OutputWindowController] = []
 
-    private var cliPath: String {
+    var cliPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
             "\(home)/supernote-obsidian-sync/.venv/bin/supernote-obsidian-sync",
@@ -682,7 +637,12 @@ final class CommandRunner: ObservableObject {
             ?? "/opt/homebrew/bin/supernote-obsidian-sync"
     }
 
-    private init() {}
+    private init() {
+        let savedTimestamp = UserDefaults.standard.double(forKey: Self.lastSupernoteRefreshAtKey)
+        if savedTimestamp > 0 {
+            self.lastSupernoteRefreshAt = Date(timeIntervalSince1970: savedTimestamp)
+        }
+    }
 
     func showLastSyncDetails() {
         guard !lastSyncText.isEmpty else { return }
@@ -764,20 +724,6 @@ final class CommandRunner: ObservableObject {
         folderName: String? = nil,
         noteFilePath: String? = nil
     ) {
-        let shouldOpenPartner = model.openSupernotePartnerBeforeSync
-        let partnerApp = model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Supernote Partner"
-            : model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedDelay = Int(model.supernotePartnerSyncDelaySeconds.trimmingCharacters(in: .whitespacesAndNewlines))
-        let delaySeconds: Int
-        if let parsedDelay,
-           parsedDelay > 0,
-           !UInt64(parsedDelay).multipliedReportingOverflow(by: 1_000_000_000).overflow {
-            delaySeconds = parsedDelay
-        } else {
-            delaySeconds = 15
-        }
-
         let trimmedFolder = folderName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedFile = noteFilePath?.trimmingCharacters(in: .whitespacesAndNewlines)
         var syncArguments = ["--once"]
@@ -798,6 +744,68 @@ final class CommandRunner: ObservableObject {
         } else {
             windowTitle = "Sync Now"
             contextSummary = "All configured folders"
+        }
+
+        executeSyncCommand(
+            model: model,
+            syncArguments: syncArguments,
+            windowTitle: windowTitle,
+            contextSummary: contextSummary
+        )
+    }
+
+    func runSyncSelectedFiles(
+        model: SettingsViewModel,
+        filePaths: [String]
+    ) {
+        var uniquePaths: [String] = []
+        var seen = Set<String>()
+        for rawPath in filePaths {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                uniquePaths.append(trimmed)
+            }
+        }
+        guard !uniquePaths.isEmpty else { return }
+
+        if uniquePaths.count == 1 {
+            runSyncNow(model: model, noteFilePath: uniquePaths[0])
+            return
+        }
+
+        var syncArguments = ["--once"]
+        for path in uniquePaths {
+            syncArguments.append(contentsOf: ["--file", path])
+        }
+
+        executeSyncCommand(
+            model: model,
+            syncArguments: syncArguments,
+            windowTitle: "Sync Selected (\(uniquePaths.count) files)",
+            contextSummary: "\(uniquePaths.count) selected files"
+        )
+    }
+
+    private func executeSyncCommand(
+        model: SettingsViewModel,
+        syncArguments: [String],
+        windowTitle: String,
+        contextSummary: String
+    ) {
+        guard !isSyncing && !isRefreshingFiles else { return }
+
+        let shouldOpenPartner = model.openSupernotePartnerBeforeSync
+        let partnerApp = model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Supernote Partner"
+            : model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedDelay = Int(model.supernotePartnerSyncDelaySeconds.trimmingCharacters(in: .whitespacesAndNewlines))
+        let delaySeconds: Int
+        if let parsedDelay,
+           parsedDelay > 0,
+           !UInt64(parsedDelay).multipliedReportingOverflow(by: 1_000_000_000).overflow {
+            delaySeconds = parsedDelay
+        } else {
+            delaySeconds = 15
         }
 
         let syncRunningOutput = initialOutput(for: syncArguments, title: windowTitle)
@@ -826,7 +834,7 @@ final class CommandRunner: ObservableObject {
                         self.isSyncing = false
                         self.syncFractionCompleted = nil
                         self.syncStageSummary = ""
-                        self.lastSyncSummary = "❌ Could not open Supernote Partner — Show Details"
+                        self.lastSyncSummary = "Could not open Supernote Partner"
                         self.lastSyncFailed = true
                         self.lastSyncText = openResult.displayText
                         self.showLastSyncDetails()
@@ -883,14 +891,16 @@ final class CommandRunner: ObservableObject {
                 let summaryLabel: String
                 if result.succeeded {
                     if result.displayText.contains("Changes found and synced") {
-                        summaryLabel = "✅ Last sync: Changes found and synced"
+                        summaryLabel = "Last sync: Changes found and synced"
                     } else if result.displayText.contains("No changes found") {
-                        summaryLabel = "✅ Last sync: No changes found"
+                        summaryLabel = "Last sync: No changes found"
                     } else {
-                        summaryLabel = "✅ Sync completed"
+                        summaryLabel = "Sync completed"
                     }
+                } else if result.displayText.contains("Obsidian is not running") {
+                    summaryLabel = "Obsidian is not running"
                 } else {
-                    summaryLabel = "❌ Last sync failed — Show Details"
+                    summaryLabel = "Last sync failed"
                 }
 
                 self.lastSyncSummary = summaryLabel
@@ -938,11 +948,12 @@ final class CommandRunner: ObservableObject {
                 self.isRefreshingFiles = false
                 self.fileListRefreshToken = UUID()
                 if openResult.succeeded {
-                    self.lastSyncFailed = false
-                    self.lastSyncSummary = "✅ Files refreshed from Supernote Partner"
+                    let now = Date()
+                    self.lastSupernoteRefreshAt = now
+                    UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastSupernoteRefreshAtKey)
                 } else {
                     self.lastSyncFailed = false
-                    self.lastSyncSummary = "✅ Local file list refreshed"
+                    self.lastSyncSummary = "Supernote Partner not found — local files rescanned"
                 }
             }
         }
@@ -1171,6 +1182,8 @@ nonisolated struct SyncProgressEvent: Decodable, Sendable {
     let notebook: String?
     let notebook_index: Int?
     let notebook_count: Int?
+    let file_index: Int?
+    let file_count: Int?
     let note: String?
     let note_name: String?
     let provider: String?
@@ -1312,6 +1325,8 @@ final class SyncProgressTracker {
     private var notebook: String?
     private var notebookIndex: Int?
     private var notebookCount: Int?
+    private var fileIndex: Int?
+    private var fileCount: Int?
     private var noteName: String?
     private var notePath: String?
     private var provider: String?
@@ -1330,11 +1345,17 @@ final class SyncProgressTracker {
     }
 
     var currentStageDescription: String {
-        stageDescription
+        if let fileIndex, let fileCount, fileCount > 1 {
+            return "Syncing \(fileIndex) of \(fileCount) — \(stageDescription)"
+        }
+        return stageDescription
     }
 
     var currentContextSummary: String {
         var parts: [String] = []
+        if let fileIndex, let fileCount, fileCount > 1 {
+            parts.append("File \(fileIndex) of \(fileCount)")
+        }
         if let notebook {
             if let notebookIndex, let notebookCount {
                 parts.append("Folder: \(notebook) (\(notebookIndex)/\(notebookCount))")
@@ -1351,19 +1372,26 @@ final class SyncProgressTracker {
     }
 
     var fractionCompleted: Double? {
-        let folderCount = max(notebookCount ?? 1, 1)
-        let folderIndex = min(max(notebookIndex ?? 1, 1), folderCount)
-        let folderBase = Double(folderIndex - 1) / Double(folderCount)
-        let folderSpan = 1.0 / Double(folderCount)
+        let unitCount: Int
+        let unitIndex: Int
+        if let fileIndex, let fileCount, fileCount > 1 {
+            unitCount = fileCount
+            unitIndex = min(max(fileIndex, 1), fileCount)
+        } else {
+            unitCount = max(notebookCount ?? 1, 1)
+            unitIndex = min(max(notebookIndex ?? 1, 1), unitCount)
+        }
+        let unitBase = Double(unitIndex - 1) / Double(unitCount)
+        let unitSpan = 1.0 / Double(unitCount)
 
         guard let totalPages, totalPages > 0 else {
             if stage == "writing_markdown" {
-                return min(max(folderBase + folderSpan * 0.95, 0.0), 1.0)
+                return min(max(unitBase + unitSpan * 0.95, 0.0), 1.0)
             }
             if stage == "done" {
-                return min(max(folderBase + folderSpan, 0.0), 1.0)
+                return min(max(unitBase + unitSpan, 0.0), 1.0)
             }
-            return nil
+            return fileCount ?? 0 > 1 ? unitBase : nil
         }
 
         let pageRatio: Double
@@ -1392,7 +1420,7 @@ final class SyncProgressTracker {
             return nil
         }
 
-        return min(max(folderBase + folderSpan * noteFraction, 0.0), 1.0)
+        return min(max(unitBase + unitSpan * noteFraction, 0.0), 1.0)
     }
 
     func apply(_ event: SyncProgressEvent) -> String {
@@ -1406,6 +1434,12 @@ final class SyncProgressTracker {
         }
         if let notebookCount = event.notebook_count {
             self.notebookCount = notebookCount
+        }
+        if let fileIndex = event.file_index {
+            self.fileIndex = fileIndex
+        }
+        if let fileCount = event.file_count {
+            self.fileCount = fileCount
         }
         if let noteName = event.note_name, !noteName.isEmpty {
             self.noteName = noteName
@@ -1430,6 +1464,18 @@ final class SyncProgressTracker {
         }
 
         switch event.stage {
+        case "batch_file":
+            page = nil
+            totalPages = nil
+            changedIndex = nil
+            changedCount = nil
+            let currentNote = noteName ?? notePath ?? "note"
+            if let fileIndex, let fileCount, fileCount > 1 {
+                stageDescription = "Preparing \(currentNote) (\(fileIndex) of \(fileCount))…"
+            } else {
+                stageDescription = "Preparing \(currentNote)…"
+            }
+
         case "scanning":
             noteName = nil
             notePath = nil
@@ -1796,9 +1842,9 @@ enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .image:
-            return "🖼️ Image Region (Insert as Image)"
+            return "Image Region"
         case .ignore:
-            return "🚫 Exclude from OCR (Ignore)"
+            return "Ignore OCR"
         }
     }
 
@@ -1807,7 +1853,16 @@ enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
         case .image:
             return "Image"
         case .ignore:
-            return "Ignore OCR"
+            return "Ignore"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .image:
+            return "photo"
+        case .ignore:
+            return "eye.slash"
         }
     }
 
@@ -1885,11 +1940,34 @@ private struct SyncEditSavedFileRecord: Codable {
     let pages: [SyncEditSavedPageRecord]
 }
 
+private final class VaultConstrainedOpenPanelDelegate: NSObject, NSOpenSavePanelDelegate {
+    let vaultRoot: URL
+    let vaultName: String
+
+    init(vaultRoot: URL, vaultName: String) {
+        self.vaultRoot = vaultRoot
+        self.vaultName = vaultName
+    }
+
+    func panel(_ sender: Any, validate url: URL) throws {
+        guard VaultPathResolver.isURLInsideVault(url, vaultRoot: vaultRoot) else {
+            throw NSError(
+                domain: "SupsidianSyncEdit",
+                code: 3,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Please choose the vault folder or a subfolder inside '\(vaultName)'."
+                ]
+            )
+        }
+    }
+}
+
 @MainActor
 final class SyncEditViewModel: ObservableObject {
     @Published var isLoading = false
     @Published var errorMessage = ""
     @Published var statusMessage = ""
+    @Published var destinationValidationError = ""
     @Published var notePath = ""
     @Published var noteName = ""
     @Published var defaultNoteName = ""
@@ -1902,6 +1980,18 @@ final class SyncEditViewModel: ObservableObject {
     @Published var pages: [SyncEditPreviewPage] = []
     @Published var selectedPageNumber: Int = 1
     @Published var activeTool: SyncEditRegionKind = .image
+    @Published var activeOCRProvider: OCRProvider = .localOllama
+
+    private var activeOpenPanelDelegate: VaultConstrainedOpenPanelDelegate?
+
+    var configuredVaultURL: URL? {
+        VaultPathResolver.expandedStandardizedURL(for: vaultDir)
+    }
+
+    var configuredVaultName: String {
+        let name = configuredVaultURL?.lastPathComponent ?? ""
+        return name.isEmpty ? "Obsidian Vault" : name
+    }
 
     var currentPageIndex: Int? {
         pages.firstIndex(where: { $0.page_number == selectedPageNumber })
@@ -1912,13 +2002,68 @@ final class SyncEditViewModel: ObservableObject {
         return pages[idx]
     }
 
+    var totalRegionCount: Int {
+        pages.reduce(0) { $0 + $1.regions.count }
+    }
+
+    var isNoteNameCustomized: Bool {
+        customNoteName.trimmingCharacters(in: .whitespacesAndNewlines) != defaultNoteName
+    }
+
+    var isObsidianFolderCustomized: Bool {
+        customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines) != defaultObsidianFolder
+    }
+
+    var hasCustomDestination: Bool {
+        isNoteNameCustomized || isObsidianFolderCustomized
+    }
+
+    var effectiveNoteFileName: String {
+        let candidate = customNoteName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: String
+        if !candidate.isEmpty {
+            base = candidate
+        } else if !defaultNoteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            base = defaultNoteName.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            base = noteName
+        }
+        guard !base.isEmpty else { return "Untitled.md" }
+        return base.lowercased().hasSuffix(".md") ? base : "\(base).md"
+    }
+
+    var effectiveFolderDisplayName: String {
+        let candidate = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveValue = candidate.isEmpty ? defaultObsidianFolder : candidate
+        return VaultPathResolver.displayLabel(for: effectiveValue, defaultVaultDir: vaultDir)
+    }
+
+    var effectiveFolderFullPathTooltip: String {
+        let candidate = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveValue = candidate.isEmpty ? defaultObsidianFolder : candidate
+        if let vaultURL = configuredVaultURL,
+           let normalized = VaultPathResolver.normalizeFolderWithinVault(
+               rawFolder: effectiveValue,
+               vaultRoot: vaultURL
+           ),
+           let resolved = VaultPathResolver.resolveTargetDirectory(
+               folder: normalized,
+               defaultVaultDir: vaultURL.path
+           ) {
+            return "Destination inside '\(configuredVaultName)': \(resolved.path)"
+        }
+        return "Choose a folder inside '\(configuredVaultName)'"
+    }
+
     func load(noteFilePath: String, folderName: String?) {
         isLoading = true
         errorMessage = ""
+        destinationValidationError = ""
         statusMessage = "Rendering preview pages…"
         self.notePath = noteFilePath
         self.folderName = folderName ?? ""
         self.noteName = URL(fileURLWithPath: noteFilePath).lastPathComponent
+        self.activeOCRProvider = SettingsViewModel().selectedOCRProvider
 
         Task {
             do {
@@ -1958,49 +2103,98 @@ final class SyncEditViewModel: ObservableObject {
         }
     }
 
-    func chooseObsidianDestinationFolder() {
+    func chooseObsidianDestinationFolder(anchorWindow: NSWindow? = nil) {
+        guard let vaultURL = configuredVaultURL else {
+            destinationValidationError = "No Obsidian vault is configured in Settings."
+            return
+        }
+
         let panel = NSOpenPanel()
-        panel.title = "Choose Destination Folder inside Obsidian Vault"
+        panel.title = "Choose Folder inside \(configuredVaultName)"
+        panel.message = "Select the vault root or a subfolder inside '\(configuredVaultName)'."
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
 
-        let rawVault = vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let expandedVault = (rawVault as NSString).expandingTildeInPath
-        let vaultURL = rawVault.isEmpty ? nil : URL(fileURLWithPath: expandedVault).standardizedFileURL
+        let delegate = VaultConstrainedOpenPanelDelegate(
+            vaultRoot: vaultURL,
+            vaultName: configuredVaultName
+        )
+        activeOpenPanelDelegate = delegate
+        panel.delegate = delegate
 
-        if let vaultURL {
-            let currentRel = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-            let startURL = currentRel.isEmpty ? vaultURL : vaultURL.appendingPathComponent(currentRel)
-            panel.directoryURL = FileManager.default.fileExists(atPath: startURL.path) ? startURL : vaultURL
+        let effectiveCurrent = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultObsidianFolder
+            : customObsidianFolder
+        if let normalized = VaultPathResolver.normalizeFolderWithinVault(
+            rawFolder: effectiveCurrent,
+            vaultRoot: vaultURL
+        ),
+           let startURL = VaultPathResolver.resolveTargetDirectory(
+               folder: normalized,
+               defaultVaultDir: vaultURL.path
+           ),
+           FileManager.default.fileExists(atPath: startURL.path) {
+            panel.directoryURL = startURL
+        } else if FileManager.default.fileExists(atPath: vaultURL.path) {
+            panel.directoryURL = vaultURL
         }
 
-        guard panel.runModal() == .OK, let chosenURL = panel.url else {
+        let applySelection: (URL) -> Void = { [weak self] chosenURL in
+            guard let self else { return }
+            guard VaultPathResolver.isURLInsideVault(chosenURL, vaultRoot: vaultURL) else {
+                self.destinationValidationError = "Destination must be inside '\(self.configuredVaultName)'."
+                return
+            }
+            let storedValue = VaultPathResolver.formatStoredFolderPath(
+                chosenURL: chosenURL,
+                defaultVaultDir: vaultURL.path,
+                allowDotForVaultRoot: true
+            )
+            self.customObsidianFolder = storedValue
+            self.destinationValidationError = ""
+            let label = VaultPathResolver.displayLabel(for: storedValue, defaultVaultDir: vaultURL.path)
+            self.statusMessage = "Destination folder updated to '\(label)'."
+        }
+
+        if let anchorWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.beginSheetModal(for: anchorWindow) { [weak self] response in
+                let chosenURL = response == .OK ? panel.url : nil
+                Task { @MainActor [weak self] in
+                    self?.activeOpenPanelDelegate = nil
+                    if let chosenURL {
+                        applySelection(chosenURL)
+                    }
+                }
+            }
             return
         }
 
-        let chosenStandard = chosenURL.standardizedFileURL.path
-        if let vaultPath = vaultURL?.path, !vaultPath.isEmpty {
-            if chosenStandard == vaultPath {
-                customObsidianFolder = ""
-                statusMessage = "Destination set to vault root."
-                return
-            }
-            if chosenStandard.hasPrefix(vaultPath + "/") {
-                customObsidianFolder = String(chosenStandard.dropFirst(vaultPath.count + 1))
-                statusMessage = "Destination folder updated to '\(customObsidianFolder)'."
-                return
-            }
+        defer { activeOpenPanelDelegate = nil }
+        guard panel.runModal() == .OK, let chosenURL = panel.url else {
+            return
         }
-        customObsidianFolder = chosenURL.lastPathComponent
-        statusMessage = "Destination folder updated to '\(customObsidianFolder)'."
+        applySelection(chosenURL)
+    }
+
+    func resetNoteNameToDefault() {
+        customNoteName = defaultNoteName
+        statusMessage = "Reset output filename to default."
+    }
+
+    func resetObsidianFolderToDefault() {
+        customObsidianFolder = defaultObsidianFolder
+        destinationValidationError = ""
+        statusMessage = "Reset destination folder to default."
     }
 
     func resetDestinationToDefault() {
         customNoteName = defaultNoteName
         customObsidianFolder = defaultObsidianFolder
-        statusMessage = "Reset filename and vault folder to defaults."
+        destinationValidationError = ""
+        statusMessage = "Reset filename and destination folder to defaults."
     }
 
     func addRegion(onPage pageNumber: Int, box2D: [Int]) {
@@ -2072,9 +2266,26 @@ final class SyncEditViewModel: ObservableObject {
             ? ""
             : trimmedCustomName
         let trimmedCustomFolder = customObsidianFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedCustomFolder = (trimmedCustomFolder == defaultObsidianFolder)
-            ? ""
-            : trimmedCustomFolder
+        let savedCustomFolder: String
+        if trimmedCustomFolder.isEmpty || trimmedCustomFolder == defaultObsidianFolder {
+            savedCustomFolder = ""
+            destinationValidationError = ""
+        } else if let vaultURL = configuredVaultURL {
+            guard let normalizedFolder = VaultPathResolver.normalizeFolderWithinVault(
+                rawFolder: trimmedCustomFolder,
+                vaultRoot: vaultURL
+            ) else {
+                destinationValidationError = "Destination folder must stay inside '\(configuredVaultName)'."
+                statusMessage = destinationValidationError
+                return false
+            }
+            destinationValidationError = ""
+            savedCustomFolder = (normalizedFolder == defaultObsidianFolder) ? "" : normalizedFolder
+        } else {
+            destinationValidationError = "No Obsidian vault is configured in Settings."
+            statusMessage = destinationValidationError
+            return false
+        }
 
         let record = SyncEditSavedFileRecord(
             schema_version: 1,
@@ -2096,690 +2307,13 @@ final class SyncEditViewModel: ObservableObject {
             let data = try encoder.encode(record)
             try data.write(to: fileURL, options: [.atomic])
             let total = pages.reduce(0) { $0 + $1.regions.count }
-            statusMessage = "✅ Saved \(total) region(s). Unchanged pages will keep these regions on future updates."
+            statusMessage = "Saved \(total) region(s). Unchanged pages keep these regions on future updates."
+            CommandRunner.shared.fileListRefreshToken = UUID()
             return true
         } catch {
             errorMessage = "Could not save regions: \(error.localizedDescription)"
             return false
         }
-    }
-}
-
-enum SyncEditResizeHandle: CaseIterable {
-    case topLeft
-    case top
-    case topRight
-    case right
-    case bottomRight
-    case bottom
-    case bottomLeft
-    case left
-
-    func point(in rect: CGRect) -> CGPoint {
-        switch self {
-        case .topLeft:
-            return CGPoint(x: rect.minX, y: rect.minY)
-        case .top:
-            return CGPoint(x: rect.midX, y: rect.minY)
-        case .topRight:
-            return CGPoint(x: rect.maxX, y: rect.minY)
-        case .right:
-            return CGPoint(x: rect.maxX, y: rect.midY)
-        case .bottomRight:
-            return CGPoint(x: rect.maxX, y: rect.maxY)
-        case .bottom:
-            return CGPoint(x: rect.midX, y: rect.maxY)
-        case .bottomLeft:
-            return CGPoint(x: rect.minX, y: rect.maxY)
-        case .left:
-            return CGPoint(x: rect.minX, y: rect.midY)
-        }
-    }
-}
-
-private enum SyncEditDragInteraction {
-    case creatingNew(start: CGPoint, current: CGPoint)
-    case resizing(regionID: String, handle: SyncEditResizeHandle, initialBox: [Int])
-    case moving(regionID: String, initialBox: [Int])
-}
-
-struct SyncEditPageCanvasView: View {
-    let page: SyncEditPreviewPage
-    let activeTool: SyncEditRegionKind
-    let onAddRegion: ([Int]) -> Void
-    let onUpdateRegion: (String, [Int]) -> Void
-    let onRemoveRegion: (String) -> Void
-
-    @State private var interaction: SyncEditDragInteraction?
-    @State private var selectedRegionID: String?
-
-    var body: some View {
-        GeometryReader { geo in
-            if let nsImage = NSImage(contentsOfFile: page.image_path) {
-                let imageSize = CGSize(
-                    width: max(1, CGFloat(page.width)),
-                    height: max(1, CGFloat(page.height))
-                )
-                let fitRect = Self.aspectFitRect(imageSize: imageSize, in: geo.size)
-
-                ZStack(alignment: .topLeading) {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: fitRect.width, height: fitRect.height)
-                        .background(Color.white)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
-                        )
-                        .position(x: fitRect.midX, y: fitRect.midY)
-
-                    // Saved regions overlay with corner/edge resize handles
-                    ForEach(Array(page.regions.enumerated()), id: \.element.id) { index, region in
-                        let rect = Self.denormalizeBox(region.box_2d, in: fitRect)
-                        let isSelected = selectedRegionID == region.id
-
-                        ZStack(alignment: .topLeading) {
-                            Rectangle()
-                                .fill(region.kind.color.opacity(isSelected ? 0.24 : 0.16))
-                                .overlay(
-                                    Rectangle()
-                                        .stroke(region.kind.color, lineWidth: isSelected ? 2.5 : 2)
-                                )
-
-                            HStack(spacing: 5) {
-                                Text("#\(index + 1) \(region.kind.shortLabel)")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.white)
-
-                                Button {
-                                    onRemoveRegion(region.id)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.white)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Remove this region")
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(region.kind.color.opacity(0.92))
-                            .cornerRadius(4)
-                            .offset(x: 4, y: 4)
-                        }
-                        .frame(width: max(12, rect.width), height: max(12, rect.height))
-                        .position(x: rect.midX, y: rect.midY)
-
-                        // Corner & edge resize handles
-                        ForEach(SyncEditResizeHandle.allCases, id: \.self) { handle in
-                            let pt = handle.point(in: rect)
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 11, height: 11)
-                                .overlay(
-                                    Circle()
-                                        .stroke(region.kind.color, lineWidth: 2.2)
-                                )
-                                .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 1)
-                                .position(x: pt.x, y: pt.y)
-                        }
-                    }
-
-                    // Active new-region rubberband
-                    if case let .creatingNew(start, current) = interaction {
-                        let clampedStart = Self.clampPoint(start, to: fitRect)
-                        let clampedCurrent = Self.clampPoint(current, to: fitRect)
-                        let activeRect = CGRect(
-                            x: min(clampedStart.x, clampedCurrent.x),
-                            y: min(clampedStart.y, clampedCurrent.y),
-                            width: abs(clampedCurrent.x - clampedStart.x),
-                            height: abs(clampedCurrent.y - clampedStart.y)
-                        )
-                        Rectangle()
-                            .fill(activeTool.color.opacity(0.22))
-                            .overlay(
-                                Rectangle()
-                                    .stroke(
-                                        activeTool.color,
-                                        style: StrokeStyle(lineWidth: 2, dash: [5, 3])
-                                    )
-                            )
-                            .frame(width: activeRect.width, height: activeRect.height)
-                            .position(x: activeRect.midX, y: activeRect.midY)
-                    }
-                }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 2)
-                        .onChanged { value in
-                            guard fitRect.width > 10, fitRect.height > 10 else { return }
-
-                            if interaction == nil {
-                                // 1. Check if drag started on any region's corner/edge resize handle
-                                if let hit = Self.hitTestHandle(at: value.startLocation, regions: page.regions, fitRect: fitRect) {
-                                    selectedRegionID = hit.region.id
-                                    interaction = .resizing(
-                                        regionID: hit.region.id,
-                                        handle: hit.handle,
-                                        initialBox: hit.region.box_2d
-                                    )
-                                } else if let hitRegion = Self.hitTestRegionBody(at: value.startLocation, regions: page.regions, fitRect: fitRect) {
-                                    // 2. Or inside an existing region body to move it
-                                    selectedRegionID = hitRegion.id
-                                    interaction = .moving(
-                                        regionID: hitRegion.id,
-                                        initialBox: hitRegion.box_2d
-                                    )
-                                } else {
-                                    // 3. Otherwise start drawing a new rectangle
-                                    selectedRegionID = nil
-                                    interaction = .creatingNew(start: value.startLocation, current: value.location)
-                                }
-                            }
-
-                            switch interaction {
-                            case .creatingNew(let start, _):
-                                interaction = .creatingNew(start: start, current: value.location)
-
-                            case .resizing(let regionID, let handle, let initialBox):
-                                let dxNorm = Int(((value.translation.width / fitRect.width) * 1000.0).rounded())
-                                let dyNorm = Int(((value.translation.height / fitRect.height) * 1000.0).rounded())
-                                let updatedBox = Self.resizedBox(initialBox: initialBox, handle: handle, dx: dxNorm, dy: dyNorm)
-                                onUpdateRegion(regionID, updatedBox)
-
-                            case .moving(let regionID, let initialBox):
-                                let dxNorm = Int(((value.translation.width / fitRect.width) * 1000.0).rounded())
-                                let dyNorm = Int(((value.translation.height / fitRect.height) * 1000.0).rounded())
-                                let updatedBox = Self.movedBox(initialBox: initialBox, dx: dxNorm, dy: dyNorm)
-                                onUpdateRegion(regionID, updatedBox)
-
-                            case .none:
-                                break
-                            }
-                        }
-                        .onEnded { value in
-                            defer {
-                                interaction = nil
-                            }
-                            guard fitRect.width > 10, fitRect.height > 10 else { return }
-
-                            if case .creatingNew(let startRaw, _) = interaction {
-                                let start = Self.clampPoint(startRaw, to: fitRect)
-                                let end = Self.clampPoint(value.location, to: fitRect)
-                                let minX = min(start.x, end.x)
-                                let maxX = max(start.x, end.x)
-                                let minY = min(start.y, end.y)
-                                let maxY = max(start.y, end.y)
-                                guard (maxX - minX) >= 12, (maxY - minY) >= 12 else { return }
-
-                                let xmin = Int(((minX - fitRect.minX) / fitRect.width * 1000.0).rounded())
-                                let xmax = Int(((maxX - fitRect.minX) / fitRect.width * 1000.0).rounded())
-                                let ymin = Int(((minY - fitRect.minY) / fitRect.height * 1000.0).rounded())
-                                let ymax = Int(((maxY - fitRect.minY) / fitRect.height * 1000.0).rounded())
-                                let clampedBox = [
-                                    max(0, min(1000, ymin)),
-                                    max(0, min(1000, xmin)),
-                                    max(0, min(1000, ymax)),
-                                    max(0, min(1000, xmax))
-                                ]
-                                if clampedBox[0] < clampedBox[2] && clampedBox[1] < clampedBox[3] {
-                                    onAddRegion(clampedBox)
-                                }
-                            }
-                        }
-                )
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundColor(.orange)
-                    Text("Could not load preview image at \(page.image_path)")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    private static func hitTestHandle(
-        at point: CGPoint,
-        regions: [SyncEditRegionItem],
-        fitRect: CGRect
-    ) -> (region: SyncEditRegionItem, handle: SyncEditResizeHandle)? {
-        let hitRadius: CGFloat = 14
-        for region in regions.reversed() {
-            let rect = denormalizeBox(region.box_2d, in: fitRect)
-            for handle in SyncEditResizeHandle.allCases {
-                let hp = handle.point(in: rect)
-                let dist = hypot(point.x - hp.x, point.y - hp.y)
-                if dist <= hitRadius {
-                    return (region, handle)
-                }
-            }
-        }
-        return nil
-    }
-
-    private static func hitTestRegionBody(
-        at point: CGPoint,
-        regions: [SyncEditRegionItem],
-        fitRect: CGRect
-    ) -> SyncEditRegionItem? {
-        for region in regions.reversed() {
-            let rect = denormalizeBox(region.box_2d, in: fitRect)
-            // Leave top-left badge close button clickable
-            let deleteBadgeRect = CGRect(x: rect.minX, y: rect.minY, width: min(rect.width, 130), height: min(rect.height, 28))
-            if rect.contains(point) && !deleteBadgeRect.contains(point) {
-                return region
-            }
-        }
-        return nil
-    }
-
-    private static func resizedBox(
-        initialBox: [Int],
-        handle: SyncEditResizeHandle,
-        dx: Int,
-        dy: Int
-    ) -> [Int] {
-        guard initialBox.count == 4 else { return initialBox }
-        let minSize = 20
-        var ymin = initialBox[0]
-        var xmin = initialBox[1]
-        var ymax = initialBox[2]
-        var xmax = initialBox[3]
-
-        switch handle {
-        case .topLeft:
-            ymin = min(ymax - minSize, max(0, ymin + dy))
-            xmin = min(xmax - minSize, max(0, xmin + dx))
-        case .top:
-            ymin = min(ymax - minSize, max(0, ymin + dy))
-        case .topRight:
-            ymin = min(ymax - minSize, max(0, ymin + dy))
-            xmax = max(xmin + minSize, min(1000, xmax + dx))
-        case .right:
-            xmax = max(xmin + minSize, min(1000, xmax + dx))
-        case .bottomRight:
-            ymax = max(ymin + minSize, min(1000, ymax + dy))
-            xmax = max(xmin + minSize, min(1000, xmax + dx))
-        case .bottom:
-            ymax = max(ymin + minSize, min(1000, ymax + dy))
-        case .bottomLeft:
-            ymax = max(ymin + minSize, min(1000, ymax + dy))
-            xmin = min(xmax - minSize, max(0, xmin + dx))
-        case .left:
-            xmin = min(xmax - minSize, max(0, xmin + dx))
-        }
-        return [ymin, xmin, ymax, xmax]
-    }
-
-    private static func movedBox(
-        initialBox: [Int],
-        dx: Int,
-        dy: Int
-    ) -> [Int] {
-        guard initialBox.count == 4 else { return initialBox }
-        let height = initialBox[2] - initialBox[0]
-        let width = initialBox[3] - initialBox[1]
-        let clampedDX = min(max(dx, -initialBox[1]), 1000 - initialBox[3])
-        let clampedDY = min(max(dy, -initialBox[0]), 1000 - initialBox[2])
-        let newYMin = initialBox[0] + clampedDY
-        let newXMin = initialBox[1] + clampedDX
-        return [newYMin, newXMin, newYMin + height, newXMin + width]
-    }
-
-    private static func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
-        let padding: CGFloat = 12
-        let availWidth = max(1, containerSize.width - padding * 2)
-        let availHeight = max(1, containerSize.height - padding * 2)
-        let scale = min(availWidth / imageSize.width, availHeight / imageSize.height)
-        let fittedWidth = imageSize.width * scale
-        let fittedHeight = imageSize.height * scale
-        let originX = (containerSize.width - fittedWidth) / 2.0
-        let originY = (containerSize.height - fittedHeight) / 2.0
-        return CGRect(x: originX, y: originY, width: fittedWidth, height: fittedHeight)
-    }
-
-    private static func clampPoint(_ point: CGPoint, to rect: CGRect) -> CGPoint {
-        CGPoint(
-            x: min(max(point.x, rect.minX), rect.maxX),
-            y: min(max(point.y, rect.minY), rect.maxY)
-        )
-    }
-
-    private static func denormalizeBox(_ box: [Int], in fitRect: CGRect) -> CGRect {
-        guard box.count == 4 else { return .zero }
-        let ymin = CGFloat(box[0]) / 1000.0
-        let xmin = CGFloat(box[1]) / 1000.0
-        let ymax = CGFloat(box[2]) / 1000.0
-        let xmax = CGFloat(box[3]) / 1000.0
-        return CGRect(
-            x: fitRect.minX + xmin * fitRect.width,
-            y: fitRect.minY + ymin * fitRect.height,
-            width: (xmax - xmin) * fitRect.width,
-            height: (ymax - ymin) * fitRect.height
-        )
-    }
-}
-
-struct SyncEditWindowView: View {
-    @ObservedObject var viewModel: SyncEditViewModel
-    let onClose: () -> Void
-    let onSaveAndSync: (String, String?) -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Top Toolbar
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 14) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Sync Edit Mode — \(viewModel.noteName)")
-                            .font(.headline)
-                        Text("Draw rectangles for images (inserted as pictures) or areas to exclude from OCR. Everything else is processed with normal OCR.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
-                    Picker("Draw Mode", selection: $viewModel.activeTool) {
-                        ForEach(SyncEditRegionKind.allCases) { kind in
-                            Text(kind.displayName).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 420)
-
-                    Button("Clear Page") {
-                        viewModel.clearCurrentPageRegions()
-                    }
-                    .disabled(viewModel.currentPage?.regions.isEmpty ?? true)
-                }
-
-                Divider()
-
-                // File Name & Vault Location Bar
-                HStack(spacing: 12) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc.text")
-                            .foregroundColor(.secondary)
-                        Text("Note Name:")
-                            .font(.subheadline.weight(.medium))
-                        TextField(
-                            viewModel.defaultNoteName.isEmpty ? "Note title" : viewModel.defaultNoteName,
-                            text: $viewModel.customNoteName
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 200, maxWidth: 280)
-                        Text(".md")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-
-                    Divider()
-                        .frame(height: 18)
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder")
-                            .foregroundColor(.secondary)
-                        Text("Vault Folder:")
-                            .font(.subheadline.weight(.medium))
-                        TextField(
-                            viewModel.defaultObsidianFolder.isEmpty ? "Vault root" : viewModel.defaultObsidianFolder,
-                            text: $viewModel.customObsidianFolder
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 200, maxWidth: 300)
-
-                        Button("Choose…") {
-                            viewModel.chooseObsidianDestinationFolder()
-                        }
-                    }
-
-                    if viewModel.customNoteName != viewModel.defaultNoteName
-                        || viewModel.customObsidianFolder != viewModel.defaultObsidianFolder {
-                        Button("Reset to Default") {
-                            viewModel.resetDestinationToDefault()
-                        }
-                        .font(.caption)
-                    }
-
-                    Spacer()
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(Color(nsColor: .controlBackgroundColor))
-
-            Divider()
-
-            if viewModel.isLoading {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text(viewModel.statusMessage.isEmpty ? "Preparing preview…" : viewModel.statusMessage)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !viewModel.errorMessage.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "xmark.octagon.fill")
-                        .font(.largeTitle)
-                        .foregroundColor(.red)
-                    Text("Failed to open Sync Edit Mode")
-                        .font(.headline)
-                    ScrollView {
-                        Text(viewModel.errorMessage)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding()
-                    }
-                    .frame(maxHeight: 240)
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HSplitView {
-                    // Left sidebar: Pages & Regions list
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Pages (\(viewModel.pages.count))")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 10)
-                            .padding(.bottom, 6)
-
-                        List(viewModel.pages, selection: $viewModel.selectedPageNumber) { page in
-                            HStack {
-                                Text("Page \(page.page_number)")
-                                    .fontWeight(page.page_number == viewModel.selectedPageNumber ? .semibold : .regular)
-                                Spacer()
-                                if !page.regions.isEmpty {
-                                    Text("\(page.regions.count)")
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.18))
-                                        .foregroundColor(.accentColor)
-                                        .clipShape(Capsule())
-                                }
-                            }
-                            .tag(page.page_number)
-                        }
-                        .listStyle(.sidebar)
-                        .frame(minHeight: 180)
-
-                        Divider()
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Regions on Page \(viewModel.selectedPageNumber)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.secondary)
-
-                            if let currentPage = viewModel.currentPage, !currentPage.regions.isEmpty {
-                                ScrollView {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        ForEach(Array(currentPage.regions.enumerated()), id: \.element.id) { idx, region in
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                HStack(spacing: 6) {
-                                                    Circle()
-                                                        .fill(region.kind.color)
-                                                        .frame(width: 8, height: 8)
-                                                    Text("#\(idx + 1) \(region.kind.shortLabel)")
-                                                        .font(.caption.weight(.medium))
-                                                    Spacer()
-                                                    Button {
-                                                        viewModel.removeRegion(
-                                                            onPage: currentPage.page_number,
-                                                            regionID: region.id
-                                                        )
-                                                    } label: {
-                                                        Image(systemName: "trash")
-                                                            .font(.caption)
-                                                            .foregroundColor(.secondary)
-                                                    }
-                                                    .buttonStyle(.plain)
-                                                }
-
-                                                if region.kind == .image {
-                                                    TextField(
-                                                        "Optional caption…",
-                                                        text: Binding(
-                                                            get: { region.caption ?? "" },
-                                                            set: { newText in
-                                                                viewModel.updateRegionCaption(
-                                                                    onPage: currentPage.page_number,
-                                                                    regionID: region.id,
-                                                                    caption: newText
-                                                                )
-                                                            }
-                                                        )
-                                                    )
-                                                    .textFieldStyle(.roundedBorder)
-                                                    .font(.caption)
-                                                }
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 6)
-                                            .background(Color.secondary.opacity(0.08))
-                                            .cornerRadius(6)
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text("No regions on this page.\nFull page will be sent to OCR.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        .padding(12)
-                        .frame(height: 210)
-                    }
-                    .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
-
-                    // Main page canvas
-                    if let currentPage = viewModel.currentPage {
-                        SyncEditPageCanvasView(
-                            page: currentPage,
-                            activeTool: viewModel.activeTool,
-                            onAddRegion: { box in
-                                viewModel.addRegion(onPage: currentPage.page_number, box2D: box)
-                            },
-                            onUpdateRegion: { regionID, box in
-                                viewModel.updateRegion(
-                                    onPage: currentPage.page_number,
-                                    regionID: regionID,
-                                    box2D: box
-                                )
-                            },
-                            onRemoveRegion: { regionID in
-                                viewModel.removeRegion(onPage: currentPage.page_number, regionID: regionID)
-                            }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .underPageBackgroundColor))
-                    } else {
-                        Text("No pages available")
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-            }
-
-            Divider()
-
-            // Bottom Action Bar
-            HStack(spacing: 12) {
-                if let currentPage = viewModel.currentPage {
-                    Button {
-                        if let idx = viewModel.currentPageIndex, idx > 0 {
-                            viewModel.selectedPageNumber = viewModel.pages[idx - 1].page_number
-                        }
-                    } label: {
-                        Label("Previous Page", systemImage: "chevron.left")
-                    }
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                    .disabled((viewModel.currentPageIndex ?? 0) <= 0)
-
-                    Text("Page \(currentPage.page_number) of \(viewModel.pages.count)")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-
-                    Button {
-                        if let idx = viewModel.currentPageIndex, idx + 1 < viewModel.pages.count {
-                            viewModel.selectedPageNumber = viewModel.pages[idx + 1].page_number
-                        }
-                    } label: {
-                        Label("Next Page", systemImage: "chevron.right")
-                    }
-                    .keyboardShortcut(.rightArrow, modifiers: [])
-                    .disabled((viewModel.currentPageIndex ?? 0) + 1 >= viewModel.pages.count)
-
-                    Button("Undo") {
-                        viewModel.undoLastRegionOnCurrentPage()
-                    }
-                    .keyboardShortcut("z", modifiers: [.command])
-                    .disabled(currentPage.regions.isEmpty)
-                }
-
-                Spacer()
-
-                if !viewModel.statusMessage.isEmpty {
-                    Text(viewModel.statusMessage)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-
-                Button("Cancel") {
-                    onClose()
-                }
-
-                Button("Save Only") {
-                    viewModel.saveRegionsToDisk()
-                }
-                .disabled(viewModel.isLoading || viewModel.pages.isEmpty)
-
-                Button("Save & Sync File Now") {
-                    if viewModel.saveRegionsToDisk() {
-                        let targetPath = viewModel.notePath
-                        let targetFolder = viewModel.folderName.isEmpty ? nil : viewModel.folderName
-                        onClose()
-                        onSaveAndSync(targetPath, targetFolder)
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isLoading || viewModel.pages.isEmpty)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(Color(nsColor: .controlBackgroundColor))
-        }
-        .frame(minWidth: 1120, minHeight: 820)
     }
 }
 
@@ -2791,17 +2325,20 @@ final class SyncEditWindowController: NSWindowController, NSWindowDelegate {
 
     private init() {
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 920)
-        let targetWidth = min(max(1280, visibleFrame.width * 0.84), visibleFrame.width - 40)
-        let targetHeight = min(max(920, visibleFrame.height * 0.90), visibleFrame.height - 40)
+        let targetWidth = min(max(1220, visibleFrame.width * 0.82), visibleFrame.width - 40)
+        let targetHeight = min(max(840, visibleFrame.height * 0.88), visibleFrame.height - 40)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "Sync Edit Mode"
-        window.minSize = NSSize(width: 1120, height: 820)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
+        window.minSize = NSSize(width: 980, height: 680)
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
         window.center()
@@ -2809,7 +2346,7 @@ final class SyncEditWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
 
-        let rootView = SyncEditWindowView(
+        let rootView = SyncEditStudioView(
             viewModel: viewModel,
             onClose: { [weak self] in
                 self?.window?.close()

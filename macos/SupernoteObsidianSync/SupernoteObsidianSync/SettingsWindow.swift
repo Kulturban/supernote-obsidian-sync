@@ -10,7 +10,7 @@ extension Notification.Name {
 
 // MARK: - Models
 
-struct NotebookConfig: Identifiable, Codable {
+struct NotebookConfig: Identifiable, Codable, Equatable {
     var id = UUID()
     var name: String
     var source_dir: String
@@ -231,29 +231,94 @@ enum OCRProvider: String, CaseIterable, Identifiable {
         switch self {
         case .gemini:
             return [
-                CloudModelPreset(modelId: "gemini-3.5-flash-lite", label: "Sehr schnell & günstig"),
-                CloudModelPreset(modelId: "gemini-3.8-flash", label: "Schneller Nachfolger von 2.5 Pro"),
-                CloudModelPreset(modelId: "gemini-4-hydrogen", label: "Empfohlen — schnell & ausgewogen"),
-                CloudModelPreset(modelId: "gemini-4-neon", label: "Hohe Präzision (Handschrift/Skizzen)"),
-                CloudModelPreset(modelId: "gemini-4-argon", label: "Effizientes Frontier-Reasoning"),
-                CloudModelPreset(modelId: "gemini-4-carbon", label: "Maximum — visuell komplexe Seiten"),
+                CloudModelPreset(modelId: "gemini-3.5-flash-lite", label: "Fast & low cost"),
+                CloudModelPreset(modelId: "gemini-3.8-flash", label: "Fast successor to 2.5 Pro"),
+                CloudModelPreset(modelId: "gemini-4-hydrogen", label: "Recommended — fast & balanced"),
+                CloudModelPreset(modelId: "gemini-4-neon", label: "High precision (handwriting & sketches)"),
+                CloudModelPreset(modelId: "gemini-4-argon", label: "Efficient frontier reasoning"),
+                CloudModelPreset(modelId: "gemini-4-carbon", label: "Maximum — visually complex pages"),
             ]
         case .claude:
             return [
-                CloudModelPreset(modelId: "claude-haiku-5-5", label: "Sehr schnell & günstig"),
-                CloudModelPreset(modelId: "claude-sonnet-5-5", label: "Empfohlen — ausgewogen"),
-                CloudModelPreset(modelId: "claude-opus-5-5", label: "Hohe Präzision"),
+                CloudModelPreset(modelId: "claude-haiku-5-5", label: "Fast & low cost"),
+                CloudModelPreset(modelId: "claude-sonnet-5-5", label: "Recommended — balanced"),
+                CloudModelPreset(modelId: "claude-opus-5-5", label: "High precision"),
                 CloudModelPreset(modelId: "claude-fable-5-2", label: "Maximum"),
             ]
         case .openai:
             return [
-                CloudModelPreset(modelId: "gpt-6-luna", label: "Sehr schnell & günstig"),
-                CloudModelPreset(modelId: "gpt-6.1-terra", label: "Empfohlen — Visual Reasoning & Koordinaten"),
-                CloudModelPreset(modelId: "gpt-6.2-sol", label: "Ausgewogenes Flaggschiff"),
+                CloudModelPreset(modelId: "gpt-6-luna", label: "Fast & low cost"),
+                CloudModelPreset(modelId: "gpt-6.1-terra", label: "Recommended — visual reasoning & coordinates"),
+                CloudModelPreset(modelId: "gpt-6.2-sol", label: "Balanced flagship"),
                 CloudModelPreset(modelId: "gpt-6.2-astra", label: "Maximum"),
             ]
         case .mistral, .localOllama, .hybridMarkerOlmocr, .none:
             return []
+        }
+    }
+
+    var supportsCustomPromptInstructions: Bool {
+        switch self {
+        case .localOllama, .hybridMarkerOlmocr, .gemini, .claude, .openai:
+            return true
+        case .mistral, .none:
+            return false
+        }
+    }
+
+    var supportsSyncEditRegions: Bool {
+        switch self {
+        case .localOllama, .hybridMarkerOlmocr, .gemini, .claude, .openai:
+            return true
+        case .mistral, .none:
+            return false
+        }
+    }
+
+    var supportsHashTaskConversion: Bool {
+        self != .none
+    }
+
+    var capabilityTags: [(title: String, icon: String)] {
+        switch self {
+        case .localOllama:
+            return [
+                ("On-Device · Private", "lock.shield"),
+                ("Page Cache", "internaldrive"),
+                ("Blank-Page Filter", "doc.viewfinder"),
+                ("Custom Prompts", "text.bubble"),
+                ("Sync Edit Regions", "crop")
+            ]
+        case .hybridMarkerOlmocr:
+            return [
+                ("On-Device · Private", "lock.shield"),
+                ("Page Cache", "internaldrive"),
+                ("Blank-Page Filter", "doc.viewfinder"),
+                ("Auto Sketch Crop", "photo.on.rectangle"),
+                ("Custom Prompts", "text.bubble"),
+                ("Sync Edit Regions", "crop")
+            ]
+        case .gemini, .claude, .openai:
+            return [
+                ("Cloud · API Key", "cloud"),
+                ("Page Cache", "internaldrive"),
+                ("Blank-Page Filter", "doc.viewfinder"),
+                ("Auto Sketch Crop", "photo.on.rectangle"),
+                ("Custom Prompts", "text.bubble"),
+                ("Sync Edit Regions", "crop")
+            ]
+        case .mistral:
+            return [
+                ("Cloud · API Key", "cloud"),
+                ("Full-PDF OCR", "doc.richtext"),
+                ("Auto Sketch Crop", "photo.on.rectangle")
+            ]
+        case .none:
+            return [
+                ("On-Device · No OCR", "lock.shield"),
+                ("PDF Embed Only", "doc.richtext"),
+                ("No API Key", "checkmark.circle")
+            ]
         }
     }
 
@@ -321,6 +386,7 @@ struct SyncConfig: Codable {
     var openai_api_key: String
     var local_ollama_url: String
     var local_ollama_model: String
+    var local_ollama_fallback_model: String
     var local_ollama_num_ctx: Int
     var local_ollama_unload_after_note: Bool
     var hybrid_marker_command: String
@@ -348,8 +414,9 @@ struct SyncConfig: Codable {
         anthropic_api_key: "",
         openai_api_key: "",
         local_ollama_url: "http://localhost:11434/api/generate",
-        local_ollama_model: "richardyoung/olmocr2:7b-q8",
-        local_ollama_num_ctx: 8192,
+        local_ollama_model: "qwen3.5:9b",
+        local_ollama_fallback_model: "",
+        local_ollama_num_ctx: 16384,
         local_ollama_unload_after_note: true,
         hybrid_marker_command: "marker_single",
         annotated_pdf_pages_mode: AnnotatedPDFPagesMode.annotatedOnly.rawValue,
@@ -378,6 +445,7 @@ struct SyncConfig: Codable {
         case openai_api_key
         case local_ollama_url
         case local_ollama_model
+        case local_ollama_fallback_model
         case local_ollama_num_ctx
         case local_ollama_unload_after_note
         case hybrid_marker_command
@@ -407,6 +475,7 @@ struct SyncConfig: Codable {
         openai_api_key: String = "",
         local_ollama_url: String,
         local_ollama_model: String,
+        local_ollama_fallback_model: String = "",
         local_ollama_num_ctx: Int,
         local_ollama_unload_after_note: Bool,
         hybrid_marker_command: String,
@@ -434,6 +503,7 @@ struct SyncConfig: Codable {
         self.openai_api_key = openai_api_key
         self.local_ollama_url = local_ollama_url
         self.local_ollama_model = local_ollama_model
+        self.local_ollama_fallback_model = local_ollama_fallback_model
         self.local_ollama_num_ctx = local_ollama_num_ctx
         self.local_ollama_unload_after_note = local_ollama_unload_after_note
         self.hybrid_marker_command = hybrid_marker_command
@@ -466,8 +536,9 @@ struct SyncConfig: Codable {
         self.anthropic_api_key = try container.decodeIfPresent(String.self, forKey: .anthropic_api_key) ?? ""
         self.openai_api_key = try container.decodeIfPresent(String.self, forKey: .openai_api_key) ?? ""
         self.local_ollama_url = try container.decodeIfPresent(String.self, forKey: .local_ollama_url) ?? "http://localhost:11434/api/generate"
-        self.local_ollama_model = try container.decodeIfPresent(String.self, forKey: .local_ollama_model) ?? "richardyoung/olmocr2:7b-q8"
-        self.local_ollama_num_ctx = try container.decodeIfPresent(Int.self, forKey: .local_ollama_num_ctx) ?? 8192
+        self.local_ollama_model = try container.decodeIfPresent(String.self, forKey: .local_ollama_model) ?? "qwen3.5:9b"
+        self.local_ollama_fallback_model = try container.decodeIfPresent(String.self, forKey: .local_ollama_fallback_model) ?? ""
+        self.local_ollama_num_ctx = try container.decodeIfPresent(Int.self, forKey: .local_ollama_num_ctx) ?? 16384
         self.local_ollama_unload_after_note = try container.decodeIfPresent(Bool.self, forKey: .local_ollama_unload_after_note) ?? true
         self.hybrid_marker_command = try container.decodeIfPresent(String.self, forKey: .hybrid_marker_command) ?? "marker_single"
         self.annotated_pdf_pages_mode = AnnotatedPDFPagesMode.normalized(
@@ -486,18 +557,35 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case folders = "Folders"
     case ocrTasks = "OCR"
     case advanced = "Advanced"
-    case diagnostics = "About & Diagnose"
+    case diagnostics = "About & Diagnostics"
 
     var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .setup:
+            return "Setup"
+        case .obsidianSettings:
+            return "General"
+        case .folders:
+            return "Folders"
+        case .ocrTasks:
+            return "OCR"
+        case .advanced:
+            return "Advanced"
+        case .diagnostics:
+            return "About & Diagnostics"
+        }
+    }
 
     var icon: String {
         switch self {
         case .setup:
-            return "checkmark.seal"
+            return "checkmark.seal.fill"
         case .obsidianSettings:
-            return "gearshape"
+            return "gearshape.fill"
         case .folders:
-            return "folder"
+            return "folder.fill"
         case .ocrTasks:
             return "text.viewfinder"
         case .advanced:
@@ -507,20 +595,37 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
+    var badgeColor: Color {
+        switch self {
+        case .setup:
+            return .accentColor
+        case .obsidianSettings:
+            return .gray
+        case .folders:
+            return .blue
+        case .ocrTasks:
+            return .purple
+        case .advanced:
+            return .orange
+        case .diagnostics:
+            return .teal
+        }
+    }
+
     var subtitle: String {
         switch self {
         case .setup:
-            return "Setup progress"
+            return "Required first-time configuration"
         case .obsidianSettings:
-            return "Vault and converter"
+            return "Vault location, login startup, and converter binary"
         case .folders:
-            return "Supernote → Obsidian"
+            return "Supernote to Obsidian folder mappings"
         case .ocrTasks:
-            return "OCR and instructions"
+            return "Provider, models, custom instructions, and annotated PDFs"
         case .advanced:
-            return "Timing and startup"
+            return "Sync timing and companion app behavior"
         case .diagnostics:
-            return "Logs and checks"
+            return "Version info, system checks, and logs"
         }
     }
 }
@@ -575,7 +680,7 @@ enum SetupStep: String, CaseIterable, Identifiable {
     var buttonTitle: String {
         switch self {
         case .obsidianVault, .supernoteTool:
-            return "Open Obsidian Settings"
+            return "Open General"
         case .ocrProvider:
             return "Open OCR"
         case .folders:
@@ -648,9 +753,11 @@ final class SettingsViewModel: ObservableObject {
     @Published var isLoadingAvailableModels = false
     @Published var availableCloudModels: [String] = []
     @Published var loadAvailableModelsMessage = ""
+    @Published var loadAvailableModelsSucceeded: Bool? = nil
     @Published var localOllamaURL = "http://localhost:11434/api/generate"
-    @Published var localOllamaModel = "richardyoung/olmocr2:7b-q8"
-    @Published var localOllamaNumCtx = "8192"
+    @Published var localOllamaModel = "qwen3.5:9b"
+    @Published var localOllamaFallbackModel = ""
+    @Published var localOllamaNumCtx = "16384"
     @Published var localOllamaUnloadAfterNote = true
     @Published var hybridMarkerCommand = "marker_single"
     @Published var annotatedPDFPagesMode = AnnotatedPDFPagesMode.annotatedOnly.rawValue
@@ -659,17 +766,22 @@ final class SettingsViewModel: ObservableObject {
     @Published var notebooks: [NotebookConfig] = []
     @Published var selectedNotebookID: UUID? = nil
     @Published var statusMessage = ""
+    @Published var statusIsError = false
+    @Published var saveFeedbackVisible = false
     @Published var localOCRStatusMessage = ""
     @Published var isRunningLocalOCRCommand = false
     @Published var isInstallingOllamaModel = false
     @Published var ollamaInstallProgress: Double? = nil
     @Published var startAtLoginEnabled = false
     @Published var selectedSection: SettingsSection = .setup
+    @Published private(set) var lastSavedFormSnapshot: String = ""
 
     private let appSupportDir: URL
     private let configURL: URL
     private let envURL: URL
     private var lastLoadedConfigSignature: String = ""
+    private var wasSetupReadyOnLastSave = false
+    private var saveFeedbackTask: Task<Void, Never>?
 
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -734,13 +846,120 @@ final class SettingsViewModel: ObservableObject {
             mistralApiKey = loadEnvValue(for: "MISTRAL_API_KEY") ?? ""
             refreshStartAtLoginStatus()
             lastLoadedConfigSignature = currentFilesSignature()
+            lastSavedFormSnapshot = currentFormSnapshot
+            wasSetupReadyOnLastSave = setupReady
+            if setupReady && selectedSection == .setup {
+                selectedSection = .obsidianSettings
+            } else if !setupReady {
+                selectedSection = .setup
+            }
+            statusIsError = false
             statusMessage = "Settings loaded."
         } catch {
-            statusMessage = "❌ Failed to load settings: \(error.localizedDescription)"
+            statusIsError = true
+            statusMessage = "Failed to load settings: \(error.localizedDescription)"
         }
     }
 
-    func save() {
+    var currentFormSnapshot: String {
+        struct Snapshot: Encodable {
+            let vaultDir: String
+            let supernoteToolPath: String
+            let checkIntervalSeconds: String
+            let fileStabilityWaitSeconds: String
+            let taskMarker: String
+            let taskTag: String
+            let customOCRInstructions: [CustomOCRInstructionItem]
+            let openRequiresObsidianRunning: Bool
+            let openSupernotePartnerBeforeSync: Bool
+            let supernotePartnerApp: String
+            let supernotePartnerSyncDelaySeconds: String
+            let ocrProvider: String
+            let ocrModel: String
+            let ocrReasoningEffort: String
+            let geminiApiKey: String
+            let anthropicApiKey: String
+            let openaiApiKey: String
+            let mistralApiKey: String
+            let localOllamaURL: String
+            let localOllamaModel: String
+            let localOllamaFallbackModel: String
+            let localOllamaNumCtx: String
+            let localOllamaUnloadAfterNote: Bool
+            let hybridMarkerCommand: String
+            let annotatedPDFPagesMode: String
+            let annotatedPDFColorMode: String
+            let notebooks: [NotebookConfig]
+        }
+
+        let snapshot = Snapshot(
+            vaultDir: vaultDir,
+            supernoteToolPath: supernoteToolPath,
+            checkIntervalSeconds: checkIntervalSeconds,
+            fileStabilityWaitSeconds: fileStabilityWaitSeconds,
+            taskMarker: taskMarker,
+            taskTag: taskTag,
+            customOCRInstructions: customOCRInstructions,
+            openRequiresObsidianRunning: openRequiresObsidianRunning,
+            openSupernotePartnerBeforeSync: openSupernotePartnerBeforeSync,
+            supernotePartnerApp: supernotePartnerApp,
+            supernotePartnerSyncDelaySeconds: supernotePartnerSyncDelaySeconds,
+            ocrProvider: ocrProvider,
+            ocrModel: ocrModel,
+            ocrReasoningEffort: ocrReasoningEffort,
+            geminiApiKey: geminiApiKey,
+            anthropicApiKey: anthropicApiKey,
+            openaiApiKey: openaiApiKey,
+            mistralApiKey: mistralApiKey,
+            localOllamaURL: localOllamaURL,
+            localOllamaModel: localOllamaModel,
+            localOllamaFallbackModel: localOllamaFallbackModel,
+            localOllamaNumCtx: localOllamaNumCtx,
+            localOllamaUnloadAfterNote: localOllamaUnloadAfterNote,
+            hybridMarkerCommand: hybridMarkerCommand,
+            annotatedPDFPagesMode: annotatedPDFPagesMode,
+            annotatedPDFColorMode: annotatedPDFColorMode,
+            notebooks: notebooks
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(snapshot),
+              let str = String(data: data, encoding: .utf8)
+        else {
+            return UUID().uuidString
+        }
+        return str
+    }
+
+    var hasUnsavedChanges: Bool {
+        !lastSavedFormSnapshot.isEmpty && currentFormSnapshot != lastSavedFormSnapshot
+    }
+
+    func commitAutoSave() {
+        guard hasUnsavedChanges else { return }
+
+        let errors = validateSettings()
+        if errors.isEmpty {
+            save(showFeedback: true)
+        } else if !wasSetupReadyOnLastSave {
+            // Persist incremental onboarding steps before initial setup is complete.
+            save(showFeedback: true)
+        }
+    }
+
+    func flushPendingChangesOnClose() {
+        guard hasUnsavedChanges else { return }
+        if validateSettings().isEmpty || !wasSetupReadyOnLastSave {
+            save(showFeedback: false)
+        }
+    }
+
+    func revertUnsavedChanges() {
+        load()
+    }
+
+    func save(showFeedback: Bool = true) {
         do {
             try FileManager.default.createDirectory(
                 at: appSupportDir,
@@ -772,9 +991,10 @@ final class SettingsViewModel: ObservableObject {
                     ? "http://localhost:11434/api/generate"
                     : localOllamaURL.trimmingCharacters(in: .whitespacesAndNewlines),
                 local_ollama_model: localOllamaModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "richardyoung/olmocr2:7b-q8"
+                    ? "qwen3.5:9b"
                     : localOllamaModel.trimmingCharacters(in: .whitespacesAndNewlines),
-                local_ollama_num_ctx: parsedLocalOllamaNumCtx ?? 8192,
+                local_ollama_fallback_model: localOllamaFallbackModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                local_ollama_num_ctx: parsedLocalOllamaNumCtx ?? 16384,
                 local_ollama_unload_after_note: localOllamaUnloadAfterNote,
                 hybrid_marker_command: hybridMarkerCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "marker_single"
@@ -805,15 +1025,33 @@ final class SettingsViewModel: ObservableObject {
             }
 
             lastLoadedConfigSignature = currentFilesSignature()
+            lastSavedFormSnapshot = currentFormSnapshot
+            wasSetupReadyOnLastSave = setupReady
             NotificationCenter.default.post(name: .supsidianSettingsDidChange, object: nil)
+            statusIsError = false
+
+            if showFeedback {
+                triggerSaveFeedback()
+            }
 
             if let nextStep = nextSetupStep {
-                statusMessage = "✅ Settings saved. Continue setup: \(nextStep.title)."
+                statusMessage = "Settings saved. Continue setup: \(nextStep.title)."
             } else {
-                statusMessage = "✅ Settings saved. Sync is ready."
+                statusMessage = "Settings saved. Sync is ready."
             }
         } catch {
-            statusMessage = "❌ Failed to save settings: \(error.localizedDescription)"
+            statusIsError = true
+            statusMessage = "Failed to save settings: \(error.localizedDescription)"
+        }
+    }
+
+    private func triggerSaveFeedback() {
+        saveFeedbackTask?.cancel()
+        saveFeedbackVisible = true
+        saveFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.saveFeedbackVisible = false
         }
     }
 
@@ -864,8 +1102,9 @@ final class SettingsViewModel: ObservableObject {
         anthropicApiKey = config.anthropic_api_key
         openaiApiKey = config.openai_api_key
         localOllamaURL = config.local_ollama_url.isEmpty ? "http://localhost:11434/api/generate" : config.local_ollama_url
-        localOllamaModel = config.local_ollama_model.isEmpty ? "richardyoung/olmocr2:7b-q8" : config.local_ollama_model
-        localOllamaNumCtx = String(config.local_ollama_num_ctx > 0 ? config.local_ollama_num_ctx : 8192)
+        localOllamaModel = config.local_ollama_model.isEmpty ? "qwen3.5:9b" : config.local_ollama_model
+        localOllamaFallbackModel = config.local_ollama_fallback_model.trimmingCharacters(in: .whitespacesAndNewlines)
+        localOllamaNumCtx = String(config.local_ollama_num_ctx > 0 ? config.local_ollama_num_ctx : 16384)
         localOllamaUnloadAfterNote = config.local_ollama_unload_after_note
         hybridMarkerCommand = config.hybrid_marker_command.isEmpty ? "marker_single" : config.hybrid_marker_command
         annotatedPDFPagesMode = AnnotatedPDFPagesMode.normalized(from: config.annotated_pdf_pages_mode).rawValue
@@ -932,10 +1171,13 @@ final class SettingsViewModel: ObservableObject {
             break
         }
 
-        if vaultDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            errors.append("Obsidian vault folder is missing.")
-        } else if !isValidDirectory(vaultDir) {
-            errors.append("Obsidian vault folder does not exist.")
+        let trimmedDefaultVault = vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDefaultVault.isEmpty {
+            if notebooks.isEmpty || anyNotebookNeedsDefaultVault {
+                errors.append("Default Obsidian vault folder is missing (required for relative folder mappings).")
+            }
+        } else if !isValidDirectory(trimmedDefaultVault) {
+            errors.append("Default Obsidian vault folder does not exist.")
         }
 
         if supernoteToolPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -985,12 +1227,24 @@ final class SettingsViewModel: ObservableObject {
         return errors
     }
 
+    var anyNotebookNeedsDefaultVault: Bool {
+        if notebooks.isEmpty {
+            return true
+        }
+        return notebooks.contains { notebook in
+            !VaultPathResolver.isExplicitAbsoluteOrTilde(notebook.obsidian_note_folder)
+                || !VaultPathResolver.isExplicitAbsoluteOrTilde(notebook.attachment_folder)
+        }
+    }
+
     var setupItems: [(String, Bool, String, SettingsSection)] {
         [
             (
-                "Obsidian vault",
+                "Default Obsidian vault",
                 isSetupStepComplete(.obsidianVault),
-                vaultDir.isEmpty ? "Missing" : vaultDir,
+                vaultDir.isEmpty
+                    ? (anyNotebookNeedsDefaultVault ? "Missing" : "Optional (absolute folders)")
+                    : vaultDir,
                 .obsidianSettings
             ),
             (
@@ -1035,7 +1289,11 @@ final class SettingsViewModel: ObservableObject {
     func isSetupStepComplete(_ step: SetupStep) -> Bool {
         switch step {
         case .obsidianVault:
-            return isValidDirectory(vaultDir)
+            let trimmedDefaultVault = vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDefaultVault.isEmpty {
+                return isValidDirectory(trimmedDefaultVault)
+            }
+            return !notebooks.isEmpty && !anyNotebookNeedsDefaultVault
         case .supernoteTool:
             return FileManager.default.isExecutableFile(atPath: supernoteToolPath)
         case .ocrProvider:
@@ -1175,7 +1433,7 @@ final class SettingsViewModel: ObservableObject {
 
         guard !apiKey.isEmpty else {
             cloudConnectionTestSucceeded = false
-            cloudConnectionTestMessage = "❌ \(provider.displayName) API key is missing. Enter a key above or set \(provider.apiKeyEnvVarName)."
+            cloudConnectionTestMessage = "\(provider.displayName) API key is missing. Enter a key above or set \(provider.apiKeyEnvVarName)."
             return
         }
 
@@ -1193,30 +1451,30 @@ final class SettingsViewModel: ObservableObject {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 cloudConnectionTestSucceeded = false
-                cloudConnectionTestMessage = "❌ Unexpected non-HTTP response from \(provider.displayName)."
+                cloudConnectionTestMessage = "Unexpected non-HTTP response from \(provider.displayName)."
                 return
             }
 
             if (200...299).contains(httpResponse.statusCode) {
                 cloudConnectionTestSucceeded = true
-                cloudConnectionTestMessage = "✅ Connected to \(provider.displayName) — model '\(model)' is ready."
+                cloudConnectionTestMessage = "Connected to \(provider.displayName) — model '\(model)' is ready."
             } else {
                 let detail = Self.extractAPIErrorMessage(from: data)
                 cloudConnectionTestSucceeded = false
                 switch httpResponse.statusCode {
                 case 401, 403:
-                    cloudConnectionTestMessage = "❌ Invalid API key or insufficient permissions (HTTP \(httpResponse.statusCode)): \(detail)"
+                    cloudConnectionTestMessage = "Invalid API key or insufficient permissions (HTTP \(httpResponse.statusCode)): \(detail)"
                 case 404:
-                    cloudConnectionTestMessage = "❌ Model '\(model)' not found (HTTP 404): \(detail)"
+                    cloudConnectionTestMessage = "Model '\(model)' not found (HTTP 404): \(detail)"
                 case 429:
-                    cloudConnectionTestMessage = "❌ Rate limit or quota exceeded (HTTP 429): \(detail)"
+                    cloudConnectionTestMessage = "Rate limit or quota exceeded (HTTP 429): \(detail)"
                 default:
-                    cloudConnectionTestMessage = "❌ Connection failed (HTTP \(httpResponse.statusCode)): \(detail)"
+                    cloudConnectionTestMessage = "Connection failed (HTTP \(httpResponse.statusCode)): \(detail)"
                 }
             }
         } catch {
             cloudConnectionTestSucceeded = false
-            cloudConnectionTestMessage = "❌ Connection error: \(error.localizedDescription)"
+            cloudConnectionTestMessage = "Connection error: \(error.localizedDescription)"
         }
     }
 
@@ -1229,11 +1487,13 @@ final class SettingsViewModel: ObservableObject {
         let apiKey = resolvedCloudApiKey(for: provider)
         guard !apiKey.isEmpty else {
             availableCloudModels = []
-            loadAvailableModelsMessage = "❌ \(provider.displayName) API key is missing. Enter a key above or set \(provider.apiKeyEnvVarName)."
+            loadAvailableModelsSucceeded = false
+            loadAvailableModelsMessage = "\(provider.displayName) API key is missing. Enter a key above or set \(provider.apiKeyEnvVarName)."
             return
         }
 
         isLoadingAvailableModels = true
+        loadAvailableModelsSucceeded = nil
         loadAvailableModelsMessage = "Loading available \(provider.displayName) models…"
         defer { isLoadingAvailableModels = false }
 
@@ -1242,27 +1502,32 @@ final class SettingsViewModel: ObservableObject {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 availableCloudModels = []
-                loadAvailableModelsMessage = "❌ Unexpected non-HTTP response from \(provider.displayName)."
+                loadAvailableModelsSucceeded = false
+                loadAvailableModelsMessage = "Unexpected non-HTTP response from \(provider.displayName)."
                 return
             }
 
             guard (200...299).contains(httpResponse.statusCode) else {
                 let detail = Self.extractAPIErrorMessage(from: data)
                 availableCloudModels = []
-                loadAvailableModelsMessage = "❌ Failed to load models (HTTP \(httpResponse.statusCode)): \(detail)"
+                loadAvailableModelsSucceeded = false
+                loadAvailableModelsMessage = "Failed to load models (HTTP \(httpResponse.statusCode)): \(detail)"
                 return
             }
 
             let parsedIds = Self.parseAvailableModelIds(from: data, provider: provider)
             availableCloudModels = parsedIds
             if parsedIds.isEmpty {
-                loadAvailableModelsMessage = "⚠️ No compatible models returned by \(provider.displayName)."
+                loadAvailableModelsSucceeded = nil
+                loadAvailableModelsMessage = "No compatible models returned by \(provider.displayName)."
             } else {
-                loadAvailableModelsMessage = "✅ Loaded \(parsedIds.count) model(s) from \(provider.displayName)."
+                loadAvailableModelsSucceeded = true
+                loadAvailableModelsMessage = "Loaded \(parsedIds.count) model(s) from \(provider.displayName)."
             }
         } catch {
             availableCloudModels = []
-            loadAvailableModelsMessage = "❌ Could not load models: \(error.localizedDescription)"
+            loadAvailableModelsSucceeded = false
+            loadAvailableModelsMessage = "Could not load models: \(error.localizedDescription)"
         }
     }
 
@@ -1461,15 +1726,20 @@ final class SettingsViewModel: ObservableObject {
                 if enabled {
                     try SMAppService.mainApp.register()
                     startAtLoginEnabled = true
-                    statusMessage = "✅ Supsidian will open at login."
+                    statusIsError = false
+                    statusMessage = "Supsidian will open at login."
+                    triggerSaveFeedback()
                 } else {
                     try SMAppService.mainApp.unregister()
                     startAtLoginEnabled = false
-                    statusMessage = "✅ Supsidian will not open at login."
+                    statusIsError = false
+                    statusMessage = "Supsidian will not open at login."
+                    triggerSaveFeedback()
                 }
             } catch {
                 refreshStartAtLoginStatus()
-                statusMessage = "❌ Failed to update login setting: \(error.localizedDescription)"
+                statusIsError = true
+                statusMessage = "Failed to update login setting: \(error.localizedDescription)"
             }
 
             return
@@ -1506,18 +1776,23 @@ final class SettingsViewModel: ObservableObject {
 
                 try plist.write(to: launchAgentURL, atomically: true, encoding: .utf8)
                 startAtLoginEnabled = true
-                statusMessage = "✅ Supsidian will open at login."
+                statusIsError = false
+                statusMessage = "Supsidian will open at login."
+                triggerSaveFeedback()
             } else {
                 if FileManager.default.fileExists(atPath: launchAgentURL.path) {
                     try FileManager.default.removeItem(at: launchAgentURL)
                 }
 
                 startAtLoginEnabled = false
-                statusMessage = "✅ Supsidian will not open at login."
+                statusIsError = false
+                statusMessage = "Supsidian will not open at login."
+                triggerSaveFeedback()
             }
         } catch {
             refreshStartAtLoginStatus()
-            statusMessage = "❌ Failed to update login setting: \(error.localizedDescription)"
+            statusIsError = true
+            statusMessage = "Failed to update login setting: \(error.localizedDescription)"
         }
     }
 
@@ -1526,17 +1801,22 @@ final class SettingsViewModel: ObservableObject {
     func chooseVaultFolder() {
         chooseFolder(title: "Choose Obsidian Vault") { url in
             if self.isInsideSupernotePartnerFolder(url.path) {
-                self.statusMessage = "❌ This looks like the Supernote Partner folder. Please choose your Obsidian vault instead."
+                self.statusIsError = true
+                self.statusMessage = "This looks like the Supernote Partner folder. Please choose your Obsidian vault instead."
                 return
             }
 
+            self.statusIsError = false
             self.vaultDir = url.path
+            self.commitAutoSave()
         }
     }
 
     func chooseSupernoteTool() {
         chooseFile(title: "Choose supernote-tool") { url in
+            self.statusIsError = false
             self.supernoteToolPath = url.path
+            self.commitAutoSave()
         }
     }
 
@@ -1559,7 +1839,9 @@ final class SettingsViewModel: ObservableObject {
 
             self.notebooks.append(notebook)
             self.selectedNotebookID = notebook.id
+            self.statusIsError = false
             self.statusMessage = "Added folder: \(safeName)"
+            self.commitAutoSave()
         }
     }
 
@@ -1582,10 +1864,39 @@ final class SettingsViewModel: ObservableObject {
                 selectedNotebookID = notebooks.first?.id
             }
         }
+        statusIsError = false
         statusMessage = "Removed folder."
+        commitAutoSave()
     }
 
     // MARK: Custom OCR Instructions
+
+    var isHashTaskConversionEnabled: Bool {
+        get {
+            if let match = customOCRInstructions.first(where: {
+                let id = $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let name = $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return id == "task-conversion" || name == "task conversion"
+            }) {
+                return match.enabled
+            }
+            return true
+        }
+        set {
+            if let idx = customOCRInstructions.firstIndex(where: {
+                let id = $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let name = $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return id == "task-conversion" || name == "task conversion"
+            }) {
+                customOCRInstructions[idx].enabled = newValue
+            } else {
+                var item = CustomOCRInstructionItem.defaultTaskConversion
+                item.enabled = newValue
+                customOCRInstructions.insert(item, at: 0)
+            }
+            commitAutoSave()
+        }
+    }
 
     var selectedCustomOCRInstruction: CustomOCRInstructionItem? {
         if let id = selectedInstructionID,
@@ -1604,7 +1915,9 @@ final class SettingsViewModel: ObservableObject {
         )
         customOCRInstructions.append(item)
         selectedInstructionID = item.id
+        statusIsError = false
         statusMessage = "Added custom OCR instruction tab."
+        commitAutoSave()
     }
 
     func removeCustomOCRInstruction(_ item: CustomOCRInstructionItem) {
@@ -1618,7 +1931,9 @@ final class SettingsViewModel: ObservableObject {
                 selectedInstructionID = customOCRInstructions.first?.id
             }
         }
+        statusIsError = false
         statusMessage = "Removed instruction '\(item.name)'."
+        commitAutoSave()
     }
 
     func exportCustomOCRInstruction(_ item: CustomOCRInstructionItem) {
@@ -1641,9 +1956,11 @@ final class SettingsViewModel: ObservableObject {
             } else {
                 try item.instruction.write(to: url, atomically: true, encoding: .utf8)
             }
-            statusMessage = "✅ Saved instruction '\(item.name)' to \(url.lastPathComponent)."
+            statusIsError = false
+            statusMessage = "Saved instruction '\(item.name)' to \(url.lastPathComponent)."
         } catch {
-            statusMessage = "❌ Failed to save instruction: \(error.localizedDescription)"
+            statusIsError = true
+            statusMessage = "Failed to save instruction: \(error.localizedDescription)"
         }
     }
 
@@ -1673,7 +1990,9 @@ final class SettingsViewModel: ObservableObject {
                 )
                 customOCRInstructions.append(imported)
                 selectedInstructionID = imported.id
-                statusMessage = "✅ Loaded instruction '\(imported.name)'."
+                statusIsError = false
+                statusMessage = "Loaded instruction '\(imported.name)'."
+                commitAutoSave()
                 return
             }
 
@@ -1685,9 +2004,12 @@ final class SettingsViewModel: ObservableObject {
             )
             customOCRInstructions.append(imported)
             selectedInstructionID = imported.id
-            statusMessage = "✅ Loaded instruction '\(imported.name)'."
+            statusIsError = false
+            statusMessage = "Loaded instruction '\(imported.name)'."
+            commitAutoSave()
         } catch {
-            statusMessage = "❌ Failed to load instruction: \(error.localizedDescription)"
+            statusIsError = true
+            statusMessage = "Failed to load instruction: \(error.localizedDescription)"
         }
     }
 
@@ -1705,6 +2027,7 @@ final class SettingsViewModel: ObservableObject {
             if self.notebooks[index].name.isEmpty {
                 self.notebooks[index].name = url.lastPathComponent
             }
+            self.commitAutoSave()
         }
     }
 
@@ -1713,11 +2036,23 @@ final class SettingsViewModel: ObservableObject {
             return
         }
 
+        let startURL = VaultPathResolver.resolveTargetDirectory(
+            folder: notebooks[index].obsidian_note_folder,
+            defaultVaultDir: vaultDir
+        ) ?? obsidianVaultURL()
+
         chooseFolder(
-            title: "Choose Obsidian Folder inside Vault",
-            initialDirectory: obsidianVaultURL()
+            title: "Choose Obsidian Destination Folder (Any Vault)",
+            initialDirectory: startURL,
+            canCreateDirectories: true
         ) { url in
-            self.notebooks[index].obsidian_note_folder = self.relativeToVault(url: url)
+            let formatted = VaultPathResolver.formatStoredFolderPath(
+                chosenURL: url,
+                defaultVaultDir: self.vaultDir,
+                allowDotForVaultRoot: true
+            )
+            self.notebooks[index].obsidian_note_folder = formatted
+            self.commitAutoSave()
         }
     }
 
@@ -1726,23 +2061,63 @@ final class SettingsViewModel: ObservableObject {
             return
         }
 
+        let noteTargetURL = VaultPathResolver.resolveTargetDirectory(
+            folder: notebooks[index].obsidian_note_folder,
+            defaultVaultDir: vaultDir
+        )
+        let effectiveVaultRoot: URL? = {
+            if let noteTargetURL {
+                return VaultPathResolver.findVaultRoot(for: noteTargetURL, fallbackVaultDir: vaultDir)
+            }
+            return obsidianVaultURL()
+        }()
+
+        let startURL: URL? = {
+            let rawAtt = notebooks[index].attachment_folder.trimmingCharacters(in: .whitespacesAndNewlines)
+            if VaultPathResolver.isExplicitAbsoluteOrTilde(rawAtt),
+               let absAtt = VaultPathResolver.expandedStandardizedURL(for: rawAtt),
+               FileManager.default.fileExists(atPath: absAtt.path) {
+                return absAtt
+            }
+            if let effectiveVaultRoot {
+                let candidate = rawAtt.isEmpty ? effectiveVaultRoot : effectiveVaultRoot.appendingPathComponent(rawAtt)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+                return effectiveVaultRoot
+            }
+            return obsidianVaultURL()
+        }()
+
         chooseFolder(
-            title: "Choose Attachment Folder inside Vault",
-            initialDirectory: obsidianVaultURL()
+            title: "Choose Attachment Folder in Vault",
+            initialDirectory: startURL,
+            canCreateDirectories: true
         ) { url in
-            self.notebooks[index].attachment_folder = self.relativeToVault(url: url)
+            if let effectiveVaultRoot {
+                let formatted = VaultPathResolver.formatStoredAttachmentPath(
+                    chosenURL: url,
+                    effectiveVaultRoot: effectiveVaultRoot
+                )
+                self.notebooks[index].attachment_folder = formatted.isEmpty ? "." : formatted
+            } else {
+                self.notebooks[index].attachment_folder = url.resolvingSymlinksInPath().standardizedFileURL.path
+            }
+            self.commitAutoSave()
         }
     }
 
     private func chooseFolder(
         title: String,
         initialDirectory: URL? = nil,
+        canCreateDirectories: Bool = false,
         completion: (URL) -> Void
     ) {
         let panel = NSOpenPanel()
         panel.title = title
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
+        panel.canCreateDirectories = canCreateDirectories
         panel.allowsMultipleSelection = false
         panel.directoryURL = initialDirectory
 
@@ -1983,18 +2358,64 @@ final class SettingsViewModel: ObservableObject {
         for candidate in candidates {
             if FileManager.default.isExecutableFile(atPath: candidate) {
                 supernoteToolPath = candidate
-                statusMessage = "✅ supernote-tool found."
+                statusIsError = false
+                statusMessage = "supernote-tool found."
+                commitAutoSave()
                 return
             }
         }
 
         if let detected = runWhich("supernote-tool") {
             supernoteToolPath = detected
-            statusMessage = "✅ supernote-tool found."
+            statusIsError = false
+            statusMessage = "supernote-tool found."
+            commitAutoSave()
             return
         }
 
-        statusMessage = "❌ supernote-tool not found. Use Get supernote-tool for Obsidian or Choose…"
+        statusIsError = true
+        statusMessage = "supernote-tool not found. Use the install guide or Choose…"
+    }
+
+    func fetchInstalledOllamaModels() async -> OllamaModelQueryResult {
+        if let tagsURL = LocalModelCatalog.ollamaTagsURL(from: localOllamaURL) {
+            var request = URLRequest(url: tagsURL)
+            request.timeoutInterval = 2.5
+
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let models = json["models"] as? [[String: Any]] {
+                let names = Set(models.compactMap { entry -> String? in
+                    guard let name = entry["name"] as? String else { return nil }
+                    let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return cleaned.isEmpty ? nil : cleaned
+                })
+                return .available(names)
+            }
+        }
+
+        guard let ollamaPath = resolveExecutable("ollama") else {
+            return .ollamaNotInstalled
+        }
+
+        let listResult = await runProcessCapture(executable: ollamaPath, arguments: ["list"])
+        guard listResult.exitCode == 0 else {
+            return .ollamaNotRunning
+        }
+
+        var names = Set<String>()
+        for line in listResult.output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.uppercased().hasPrefix("NAME") {
+                continue
+            }
+            if let firstToken = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).first {
+                names.insert(String(firstToken))
+            }
+        }
+        return .available(names)
     }
 
     func checkLocalOCRDependencies() async {
@@ -2010,13 +2431,13 @@ final class SettingsViewModel: ObservableObject {
 
         guard let ollamaPath = resolveExecutable("ollama") else {
             localOCRStatusMessage = """
-            ❌ Ollama not found.
+            [Error] Ollama not found.
             Install Ollama first, then run: ollama pull \(model)
             """
             return
         }
 
-        var lines = ["✅ Ollama found: \(ollamaPath)"]
+        var lines = ["[OK] Ollama found: \(ollamaPath)"]
 
         let listResult = await runProcessCapture(
             executable: ollamaPath,
@@ -2025,13 +2446,23 @@ final class SettingsViewModel: ObservableObject {
 
         if listResult.exitCode == 0 {
             if listResult.output.contains(model) {
-                lines.append("✅ Ollama model installed: \(model)")
+                lines.append("[OK] Ollama model installed: \(model)")
             } else {
-                lines.append("❌ Ollama model missing: \(model)")
+                lines.append("[Missing] Ollama model missing: \(model)")
                 lines.append("Run: ollama pull \(model)")
             }
+
+            let fallbackModel = localOllamaFallbackModelName
+            if !fallbackModel.isEmpty {
+                if listResult.output.contains(fallbackModel) {
+                    lines.append("[OK] Ollama fallback model installed: \(fallbackModel)")
+                } else {
+                    lines.append("[Warning] Ollama fallback model missing: \(fallbackModel)")
+                    lines.append("Run: ollama pull \(fallbackModel)")
+                }
+            }
         } else {
-            lines.append("❌ Could not list Ollama models.")
+            lines.append("[Error] Could not list Ollama models.")
             lines.append(listResult.output.isEmpty ? "Make sure Ollama is running." : listResult.output)
         }
 
@@ -2041,15 +2472,15 @@ final class SettingsViewModel: ObservableObject {
                 : hybridMarkerCommand.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if let markerPath = resolveExecutable(markerCommand) {
-                lines.append("✅ Marker command found: \(markerPath)")
+                lines.append("[OK] Marker command found: \(markerPath)")
             } else {
-                lines.append("❌ Marker command not found: \(markerCommand)")
+                lines.append("[Missing] Marker command not found: \(markerCommand)")
                 lines.append("Use an absolute hybrid_marker_command path if the app cannot find marker_single.")
             }
         }
 
         if isQwen3VLThinkingModelWarning {
-            lines.append("⚠️ '\(model)' is a thinking variant that can burn all output tokens and return empty OCR pages. Use 'qwen3-vl:8b-instruct' instead.")
+            lines.append("[Warning] '\(model)' is a thinking variant that can burn all output tokens and return empty OCR pages. Use 'qwen3.5:9b' or 'qwen3-vl:8b-instruct' instead.")
         }
 
         localOCRStatusMessage = lines.joined(separator: "\n")
@@ -2062,7 +2493,7 @@ final class SettingsViewModel: ObservableObject {
 
         guard let ollamaPath = resolveExecutable("ollama") else {
             localOCRStatusMessage = """
-            ❌ Ollama was not found.
+            [Error] Ollama was not found.
             Install Ollama first, then try again.
             """
             return
@@ -2126,13 +2557,13 @@ final class SettingsViewModel: ObservableObject {
 
         if result.exitCode == 0 {
             ollamaInstallProgress = 1.0
-            localOCRStatusMessage = "✅ Ollama model installed: \(model)"
+            localOCRStatusMessage = "[OK] Ollama model installed: \(model)"
         } else {
             ollamaInstallProgress = nil
             let cleanOutput = Self.stripANSIEscapeCodes(from: result.output)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             localOCRStatusMessage = """
-            ❌ Failed to install Ollama model: \(model)
+            [Error] Failed to install Ollama model: \(model)
             \(cleanOutput)
             """
         }
@@ -2161,7 +2592,7 @@ final class SettingsViewModel: ObservableObject {
         } ?? runWhich("python3.12")
 
         guard let pythonPath else {
-            localOCRStatusMessage = "❌ Python 3.12 was not found. Install it first with: brew install python@3.12"
+            localOCRStatusMessage = "[Error] Python 3.12 was not found. Install it first with: brew install python@3.12"
             return
         }
 
@@ -2176,7 +2607,7 @@ final class SettingsViewModel: ObservableObject {
         )
         guard venvResult.exitCode == 0 else {
             localOCRStatusMessage = """
-            ❌ Failed to create Marker Python environment.
+            [Error] Failed to create Marker Python environment.
             \(venvResult.output)
             """
             return
@@ -2189,7 +2620,7 @@ final class SettingsViewModel: ObservableObject {
         )
         guard pipUpgradeResult.exitCode == 0 else {
             localOCRStatusMessage = """
-            ❌ Failed to upgrade pip in Marker environment.
+            [Error] Failed to upgrade pip in Marker environment.
             \(pipUpgradeResult.output)
             """
             return
@@ -2202,7 +2633,7 @@ final class SettingsViewModel: ObservableObject {
         )
         guard markerInstallResult.exitCode == 0 else {
             localOCRStatusMessage = """
-            ❌ Failed to install Marker.
+            [Error] Failed to install Marker.
             \(markerInstallResult.output)
             """
             return
@@ -2210,7 +2641,8 @@ final class SettingsViewModel: ObservableObject {
 
         if FileManager.default.isExecutableFile(atPath: markerPath) {
             hybridMarkerCommand = markerPath
-            localOCRStatusMessage = "✅ Marker installed. Marker command set to: \(markerPath)"
+            localOCRStatusMessage = "[OK] Marker installed. Marker command set to: \(markerPath)"
+            commitAutoSave()
         } else {
             localOCRStatusMessage = """
             Marker install finished, but marker_single was not found at:
@@ -2225,7 +2657,11 @@ final class SettingsViewModel: ObservableObject {
 
     var localOllamaModelName: String {
         let trimmed = localOllamaModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "richardyoung/olmocr2:7b-q8" : trimmed
+        return trimmed.isEmpty ? "qwen3.5:9b" : trimmed
+    }
+
+    var localOllamaFallbackModelName: String {
+        localOllamaFallbackModel.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var isQwen3VLThinkingModelWarning: Bool {
@@ -3056,7 +3492,7 @@ struct SettingsView: View {
     }
 
     private var localOllamaModelPickerField: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             SettingField(title: "Ollama model", text: $model.localOllamaModel)
 
             HStack(spacing: 6) {
@@ -3064,14 +3500,14 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                Button("qwen3-vl:8b-instruct (Recommended — 16 GB)") {
-                    model.localOllamaModel = "qwen3-vl:8b-instruct"
+                Button("qwen3.5:9b (Recommended — 16 GB)") {
+                    model.localOllamaModel = "qwen3.5:9b"
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("richardyoung/olmocr2:7b-q8") {
-                    model.localOllamaModel = "richardyoung/olmocr2:7b-q8"
+                Button("qwen3-vl:8b-instruct (Legacy 8B)") {
+                    model.localOllamaModel = "qwen3-vl:8b-instruct"
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -3079,13 +3515,13 @@ struct SettingsView: View {
 
             if model.isQwen3VLThinkingModelWarning {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("⚠️ '\(model.localOllamaModelName)' is a thinking variant that can spend all output tokens in thinking mode and return empty pages. Use 'qwen3-vl:8b-instruct' instead.")
+                    Text("⚠️ '\(model.localOllamaModelName)' is a legacy thinking variant that can spend all output tokens in thinking mode and return empty pages. Use 'qwen3.5:9b' or 'qwen3-vl:8b-instruct' instead.")
                         .font(.footnote)
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Button("Switch to qwen3-vl:8b-instruct") {
-                        model.localOllamaModel = "qwen3-vl:8b-instruct"
+                    Button("Switch to qwen3.5:9b") {
+                        model.localOllamaModel = "qwen3.5:9b"
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -3095,6 +3531,33 @@ struct SettingsView: View {
                 .background(Color.orange.opacity(0.08))
                 .cornerRadius(8)
             }
+
+            SettingField(title: "Fallback Ollama model (optional)", text: $model.localOllamaFallbackModel)
+
+            HStack(spacing: 6) {
+                Text("Fallback:")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Button("gemma4:12b (Messy cursive / loop fallback)") {
+                    model.localOllamaFallbackModel = "gemma4:12b"
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if !model.localOllamaFallbackModelName.isEmpty {
+                    Button("Off") {
+                        model.localOllamaFallbackModel = ""
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Text("Optional: if a dense page hits a repetition loop or token limit, Supsidian unloads the primary model and retries that page with the fallback model (think: false).")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -4128,17 +4591,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model = SettingsViewModel()
 
     private init() {
-        let view = SettingsView(model: model)
+        let view = SettingsShellView(model: model)
         let hostingView = NSHostingView(rootView: view)
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 720),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
 
         window.title = "Supsidian Settings"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
+        window.minSize = NSSize(width: 820, height: 560)
         window.contentView = hostingView
         window.center()
 
@@ -4152,6 +4619,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func show() {
+        model.reloadIfChanged()
+        if model.setupReady && model.selectedSection == .setup {
+            model.selectedSection = .obsidianSettings
+        }
         window?.makeKeyAndOrderFront(nil)
         window?.display()
         NSApp.activate(ignoringOtherApps: true)
@@ -4159,8 +4630,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func showSetup() {
         model.load()
-        model.selectedSection = .setup
-        show()
+        model.selectedSection = model.setupReady ? .obsidianSettings : .setup
+        window?.makeKeyAndOrderFront(nil)
+        window?.display()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.makeFirstResponder(nil)
+        model.flushPendingChangesOnClose()
     }
 }
 

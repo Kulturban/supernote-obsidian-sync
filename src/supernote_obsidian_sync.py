@@ -24,6 +24,21 @@ from dotenv import load_dotenv
 # SETTINGS PATHS
 # ------------------------------------------------------------
 
+APP_VERSION = "0.15.0"
+
+
+def get_cli_version() -> str:
+    try:
+        from importlib.metadata import version as pkg_version
+
+        resolved = str(pkg_version("supernote-obsidian-sync")).strip()
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return APP_VERSION
+
+
 APP_SUPPORT_DIR = (
     Path.home()
     / "Library"
@@ -40,6 +55,7 @@ PAGE_CACHE_DIR = APP_SUPPORT_DIR / "page_cache"
 PAGE_HASH_DPI = 200
 PAGE_HASH_ALPHA = False
 PAGE_HASH_VERSION = "rendered-page-hash-v1"
+NOTE_PAGE_FINGERPRINT_VERSION = "note-layer-sha256-v1"
 
 LAUNCH_AGENT_LABEL = "com.kulturban.supernote-obsidian-sync"
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
@@ -68,8 +84,9 @@ DEFAULT_CONFIG = {
     "anthropic_api_key": "",
     "openai_api_key": "",
     "local_ollama_url": "http://localhost:11434/api/generate",
-    "local_ollama_model": "richardyoung/olmocr2:7b-q8",
-    "local_ollama_num_ctx": 8192,
+    "local_ollama_model": "qwen3.5:9b",
+    "local_ollama_fallback_model": "",
+    "local_ollama_num_ctx": 16384,
     "local_ollama_num_predict": 2048,
     "local_ollama_repeat_penalty": 1.08,
     "local_ollama_max_image_edge_px": 1680,
@@ -389,10 +406,11 @@ LOCAL_OLLAMA_URL = (
     or "http://localhost:11434/api/generate"
 )
 LOCAL_OLLAMA_MODEL = (
-    str(config.get("local_ollama_model", "richardyoung/olmocr2:7b-q8")).strip()
-    or "richardyoung/olmocr2:7b-q8"
+    str(config.get("local_ollama_model", "qwen3.5:9b")).strip()
+    or "qwen3.5:9b"
 )
-LOCAL_OLLAMA_NUM_CTX = positive_int_or_default(config.get("local_ollama_num_ctx"), 8192)
+LOCAL_OLLAMA_FALLBACK_MODEL = str(config.get("local_ollama_fallback_model", "")).strip()
+LOCAL_OLLAMA_NUM_CTX = positive_int_or_default(config.get("local_ollama_num_ctx"), 16384)
 LOCAL_OLLAMA_NUM_PREDICT = positive_int_or_default(config.get("local_ollama_num_predict"), 2048)
 try:
     _parsed_repeat_penalty = float(config.get("local_ollama_repeat_penalty", 1.08))
@@ -498,11 +516,83 @@ PDF_DIR = VAULT_DIR
 STATE_FILE = APP_SUPPORT_DIR / "processed_notes.json"
 
 
+def _is_explicit_absolute_or_tilde(raw_path: str) -> bool:
+    cleaned = str(raw_path or "").strip()
+    return cleaned.startswith("/") or cleaned.startswith("~")
+
+
+def _clean_relative_subpath(raw_path: str) -> str:
+    parts = [p for p in Path(str(raw_path or "").strip()).parts if p not in ("", ".", "..", "/")]
+    return "/".join(parts)
+
+
+def resolve_obsidian_target_dir(
+    raw_folder: str,
+    default_vault: Path | None = None,
+) -> Path:
+    base_vault = default_vault if default_vault is not None else VAULT_DIR
+    cleaned = str(raw_folder or "").strip()
+    if not cleaned or cleaned == ".":
+        return base_vault
+    if _is_explicit_absolute_or_tilde(cleaned):
+        return Path(cleaned).expanduser().resolve()
+    rel = _clean_relative_subpath(cleaned)
+    return (base_vault / rel) if rel else base_vault
+
+
+def resolve_vault_root_for_dir(
+    target_dir: Path,
+    fallback_vault: Path | None = None,
+) -> Path:
+    try:
+        current = target_dir.expanduser().resolve()
+    except OSError:
+        current = target_dir.expanduser()
+
+    for candidate in (current, *current.parents):
+        if (candidate / ".obsidian").exists():
+            return candidate
+
+    configured_vault_raw = str(config.get("vault_dir", "")).strip()
+    if fallback_vault is not None and configured_vault_raw and not is_placeholder_path(configured_vault_raw):
+        try:
+            fallback_resolved = fallback_vault.expanduser().resolve()
+        except OSError:
+            fallback_resolved = fallback_vault.expanduser()
+        if current == fallback_resolved or fallback_resolved in current.parents:
+            return fallback_resolved
+
+    return current
+
+
+def resolve_attachment_dir_and_rel(
+    raw_attachment_folder: str,
+    effective_vault_root: Path,
+) -> tuple[Path, str]:
+    cleaned = str(raw_attachment_folder or "").strip()
+    if not cleaned or cleaned == ".":
+        base_dir = effective_vault_root
+    elif _is_explicit_absolute_or_tilde(cleaned):
+        base_dir = Path(cleaned).expanduser().resolve()
+    else:
+        rel = _clean_relative_subpath(cleaned)
+        base_dir = (effective_vault_root / rel) if rel else effective_vault_root
+
+    try:
+        rel_posix = base_dir.relative_to(effective_vault_root).as_posix()
+        if rel_posix == ".":
+            rel_posix = ""
+    except ValueError:
+        rel_posix = _clean_relative_subpath(cleaned) if not _is_explicit_absolute_or_tilde(cleaned) else base_dir.name
+
+    return base_dir, rel_posix
+
+
 def use_notebook(notebook: dict) -> None:
     """
     Set active paths for the notebook currently being scanned.
     This keeps the existing processing functions simple while allowing
-    multiple Supernote source folders.
+    multiple Supernote source folders and external Obsidian vaults.
     """
     global ACTIVE_NOTEBOOK
     global ACTIVE_ATTACHMENT_FOLDER
@@ -514,9 +604,15 @@ def use_notebook(notebook: dict) -> None:
     ACTIVE_NOTEBOOK = notebook
 
     SOURCE_DIR = expand_path(notebook["source_dir"])
-    OBSIDIAN_NOTE_DIR = VAULT_DIR / notebook["obsidian_note_folder"]
-    PDF_DIR = VAULT_DIR / notebook["attachment_folder"]
-    ACTIVE_ATTACHMENT_FOLDER = notebook["attachment_folder"]
+    OBSIDIAN_NOTE_DIR = resolve_obsidian_target_dir(
+        str(notebook.get("obsidian_note_folder", "")),
+        VAULT_DIR,
+    )
+    effective_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
+    PDF_DIR, ACTIVE_ATTACHMENT_FOLDER = resolve_attachment_dir_and_rel(
+        str(notebook.get("attachment_folder", "")),
+        effective_vault,
+    )
 
     state_file_path = Path(notebook["state_file"]).expanduser()
 
@@ -733,6 +829,45 @@ def safe_name(note_file: Path) -> str:
     return default_safe_name(note_file)
 
 
+def _resolve_custom_folder_within_vault(raw_value: str, vault_root: Path) -> str | None:
+    cleaned = str(raw_value or "").strip()
+    if not cleaned:
+        return None
+    if cleaned == ".":
+        return "."
+
+    try:
+        vault_resolved = vault_root.expanduser().resolve()
+    except OSError:
+        vault_resolved = vault_root.expanduser()
+
+    if _is_explicit_absolute_or_tilde(cleaned):
+        try:
+            candidate = Path(cleaned).expanduser().resolve()
+        except OSError:
+            candidate = Path(cleaned).expanduser()
+        if candidate == vault_resolved:
+            return "."
+        try:
+            return candidate.relative_to(vault_resolved).as_posix()
+        except ValueError:
+            log(
+                f"Ignoring custom_obsidian_folder outside configured vault '{vault_resolved}': "
+                f"{cleaned}"
+            )
+            return None
+
+    if ".." in Path(cleaned).parts:
+        log(
+            f"Ignoring custom_obsidian_folder traversal outside configured vault '{vault_resolved}': "
+            f"{cleaned}"
+        )
+        return None
+
+    rel = _clean_relative_subpath(cleaned)
+    return rel if rel else "."
+
+
 def _clean_custom_obsidian_folder(note_file: Path) -> str | None:
     edit_data = load_edit_regions(note_file)
     if not isinstance(edit_data, dict):
@@ -742,27 +877,47 @@ def _clean_custom_obsidian_folder(note_file: Path) -> str | None:
     raw_value = str(edit_data.get("custom_obsidian_folder", "")).strip()
     if not raw_value:
         return None
-    vault_str = str(VAULT_DIR)
-    if raw_value == vault_str:
-        return ""
-    if raw_value.startswith(vault_str + "/"):
-        raw_value = raw_value[len(vault_str) + 1 :]
-    parts = [p for p in Path(raw_value).parts if p not in ("", ".", "..", "/")]
-    return "/".join(parts)
+    notebook_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
+    return _resolve_custom_folder_within_vault(raw_value, notebook_vault)
 
 
 def resolve_note_obsidian_folder_rel(note_file: Path) -> str:
     custom = _clean_custom_obsidian_folder(note_file)
     if custom is not None:
         return custom
-    return str(ACTIVE_NOTEBOOK.get("obsidian_note_folder", "")).strip().strip("/")
+    return str(ACTIVE_NOTEBOOK.get("obsidian_note_folder", "")).strip()
 
 
 def resolve_note_obsidian_dir(note_file: Path) -> Path:
     custom = _clean_custom_obsidian_folder(note_file)
     if custom is not None:
-        return (VAULT_DIR / custom) if custom else VAULT_DIR
+        notebook_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
+        return resolve_obsidian_target_dir(custom, notebook_vault)
     return OBSIDIAN_NOTE_DIR
+
+
+def resolve_note_attachment_targets(note_file: Path, name: str) -> tuple[Path, str]:
+    custom = _clean_custom_obsidian_folder(note_file)
+    if custom is None:
+        obsidian_image_folder = (
+            f"{ACTIVE_ATTACHMENT_FOLDER}/{name}" if ACTIVE_ATTACHMENT_FOLDER else name
+        )
+        return PDF_DIR / name, obsidian_image_folder
+
+    note_dir = resolve_note_obsidian_dir(note_file)
+    override_vault = resolve_vault_root_for_dir(note_dir, VAULT_DIR)
+    notebook_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
+    if override_vault == notebook_vault:
+        obsidian_image_folder = (
+            f"{ACTIVE_ATTACHMENT_FOLDER}/{name}" if ACTIVE_ATTACHMENT_FOLDER else name
+        )
+        return PDF_DIR / name, obsidian_image_folder
+
+    raw_attachment_folder = str(ACTIVE_NOTEBOOK.get("attachment_folder", "")).strip()
+    att_base_dir, att_rel = resolve_attachment_dir_and_rel(raw_attachment_folder, override_vault)
+    note_attachment_dir = att_base_dir / name
+    obsidian_image_folder = f"{att_rel}/{name}" if att_rel else name
+    return note_attachment_dir, obsidian_image_folder
 
 
 def resolve_note_markdown_path(note_file: Path) -> Path:
@@ -1028,7 +1183,7 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
     if selected_provider == "mistral":
         fingerprint_data["mistral"] = {
             "model": "mistral-ocr-latest",
-            "custom_ocr_instruction": compose_custom_ocr_instruction(),
+            "hash_task_conversion": should_run_hash_task_conversion(),
         }
     elif selected_provider in CLOUD_VLM_OCR_PROVIDERS:
         fingerprint_data["cloud_vlm"] = {
@@ -1036,6 +1191,7 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
             "ocr_model": resolve_cloud_ocr_model(selected_provider),
             "ocr_reasoning_effort": resolve_ocr_reasoning_effort(),
             "visual_extraction": CLOUD_VISUAL_EXTRACTION_VERSION,
+            "skip_blank_pages": CLOUD_SKIP_BLANK_PAGES_LOCALLY,
             "custom_ocr_instruction": compose_custom_ocr_instruction(),
             "prompt": build_cloud_vlm_ocr_prompt(),
             "rendering": {
@@ -1046,9 +1202,11 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
     elif selected_provider == "local_ollama":
         fingerprint_data["local_ollama"] = {
             "model": LOCAL_OLLAMA_MODEL,
+            "fallback_model": LOCAL_OLLAMA_FALLBACK_MODEL,
             "num_ctx": LOCAL_OLLAMA_NUM_CTX,
             "pipeline_version": LOCAL_OLLAMA_PIPELINE_VERSION,
-            "qwen3_vl_chat_nothink": is_qwen3_vl_model(LOCAL_OLLAMA_MODEL),
+            "skip_blank_pages": LOCAL_OLLAMA_SKIP_BLANK_PAGES,
+            "qwen3_vl_chat_nothink": is_modern_ollama_vlm_model(LOCAL_OLLAMA_MODEL),
             "prompt": resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL),
             "rendering": {
                 "dpi": 200,
@@ -1058,9 +1216,11 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
     elif selected_provider == "hybrid_marker_olmocr":
         fingerprint_data["hybrid_marker_olmocr"] = {
             "model": LOCAL_OLLAMA_MODEL,
+            "fallback_model": LOCAL_OLLAMA_FALLBACK_MODEL,
             "num_ctx": LOCAL_OLLAMA_NUM_CTX,
             "pipeline_version": LOCAL_OLLAMA_PIPELINE_VERSION,
-            "qwen3_vl_chat_nothink": is_qwen3_vl_model(LOCAL_OLLAMA_MODEL),
+            "skip_blank_pages": LOCAL_OLLAMA_SKIP_BLANK_PAGES,
+            "qwen3_vl_chat_nothink": is_modern_ollama_vlm_model(LOCAL_OLLAMA_MODEL),
             "prompt": resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL),
             "marker_command": HYBRID_MARKER_COMMAND,
             "marker_low_memory_profile": {
@@ -1209,6 +1369,188 @@ def save_page_cache(note_file: Path, cache: dict) -> None:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+_SN_LAYER_KEYS = ("MAINLAYER", "LAYER1", "LAYER2", "LAYER3", "BGLAYER")
+
+
+def _read_sn_raw_block(fobj, address: int, file_size: int) -> bytes:
+    if address <= 0 or address + 4 > file_size:
+        return b""
+    fobj.seek(address, os.SEEK_SET)
+    length_bytes = fobj.read(4)
+    if len(length_bytes) != 4:
+        return b""
+    block_length = int.from_bytes(length_bytes, "little")
+    if block_length < 0 or address + 4 + block_length > file_size:
+        return b""
+    return fobj.read(block_length)
+
+
+def _extract_sn_metadata_params(raw_bytes: bytes) -> dict[str, str | list[str]]:
+    if not raw_bytes:
+        return {}
+    text = raw_bytes.decode("utf-8", errors="replace")
+    params: dict[str, str | list[str]] = {}
+    cursor = 0
+    length = len(text)
+    while cursor < length:
+        start = text.find("<", cursor)
+        if start < 0:
+            break
+        newline_pos = text.find("\n", start + 1)
+        cr_pos = text.find("\r", start + 1)
+        end = text.find(">", start + 1)
+        if end < 0:
+            break
+        if (newline_pos >= 0 and newline_pos < end) or (cr_pos >= 0 and cr_pos < end):
+            cursor = start + 1
+            continue
+        inner = text[start + 1 : end]
+        colon = inner.find(":")
+        if colon <= 0:
+            cursor = start + 1
+            continue
+        key = inner[:colon]
+        if "<" in key or ">" in key:
+            cursor = start + 1
+            continue
+        value = inner[colon + 1 :]
+        existing = params.get(key)
+        if existing is None:
+            params[key] = value
+        elif isinstance(existing, list):
+            existing.append(value)
+        else:
+            params[key] = [existing, value]
+        cursor = end + 1
+    return params
+
+
+def _parse_sn_metadata_block(fobj, address: int, file_size: int) -> dict[str, str | list[str]]:
+    return _extract_sn_metadata_params(_read_sn_raw_block(fobj, address, file_size))
+
+
+def _first_sn_param(params: dict[str, str | list[str]], key: str) -> str:
+    value = params.get(key)
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return value[0] if value else ""
+    return value
+
+
+def _parse_sn_int(value: str | list[str] | None) -> int:
+    if value is None:
+        return 0
+    raw = value[0] if isinstance(value, list) else value
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def compute_note_page_fingerprints(note_file: Path | None) -> list[str]:
+    """
+    Compute content-based SHA-256 fingerprints for each page of a `.note` file.
+
+    Only canonical page attributes (`PAGESTYLE`, `ORIENTATION`, `LAYERINFO`) and
+    raw layer/data block contents (`MAINLAYER`, `LAYER1..3`, `BGLAYER` or `DATA`)
+    are hashed—never file offsets—so repacking a `.note` without changing page
+    content produces identical fingerprints.
+    """
+    if note_file is None or note_file.suffix.lower() != ".note" or not note_file.is_file():
+        return []
+
+    try:
+        file_size = note_file.stat().st_size
+        if file_size < 8:
+            return []
+
+        with note_file.open("rb") as fobj:
+            fobj.seek(file_size - 4, os.SEEK_SET)
+            footer_addr_bytes = fobj.read(4)
+            if len(footer_addr_bytes) != 4:
+                return []
+            footer_address = int.from_bytes(footer_addr_bytes, "little")
+            footer = _parse_sn_metadata_block(fobj, footer_address, file_size)
+            if not footer:
+                return []
+
+            numbered_page_keys: list[tuple[int, str]] = []
+            for key in footer.keys():
+                if key.startswith("PAGE") and len(key) > 4 and key[4:].isdigit():
+                    numbered_page_keys.append((int(key[4:]), key))
+
+            page_addresses: list[int] = []
+            if numbered_page_keys:
+                for _, key in sorted(numbered_page_keys, key=lambda item: item[0]):
+                    addr = _parse_sn_int(footer.get(key))
+                    if addr > 0:
+                        page_addresses.append(addr)
+            elif "PAGE" in footer:
+                raw_pages = footer["PAGE"]
+                items = raw_pages if isinstance(raw_pages, list) else [raw_pages]
+                for item in items:
+                    addr = _parse_sn_int(item)
+                    if addr > 0:
+                        page_addresses.append(addr)
+
+            if not page_addresses:
+                return []
+
+            fingerprints: list[str] = []
+            for page_address in page_addresses:
+                page_meta = _parse_sn_metadata_block(fobj, page_address, file_size)
+                if not page_meta:
+                    return []
+
+                style = _first_sn_param(page_meta, "PAGESTYLE")
+                orientation = _first_sn_param(page_meta, "ORIENTATION")
+                layer_info = _first_sn_param(page_meta, "LAYERINFO")
+
+                hasher = hashlib.sha256()
+                hasher.update(f"{NOTE_PAGE_FINGERPRINT_VERSION}\n".encode("utf-8"))
+                hasher.update(
+                    f"PAGESTYLE={style}\nORIENTATION={orientation}\nLAYERINFO={layer_info}\n".encode("utf-8")
+                )
+
+                has_layers = any(layer_key in page_meta for layer_key in _SN_LAYER_KEYS)
+                if has_layers:
+                    for layer_key in _SN_LAYER_KEYS:
+                        layer_addr = _parse_sn_int(page_meta.get(layer_key))
+                        if layer_addr > 0:
+                            layer_meta = _parse_sn_metadata_block(fobj, layer_addr, file_size)
+                            protocol = _first_sn_param(layer_meta, "LAYERPROTOCOL")
+                            bitmap_addr = _parse_sn_int(layer_meta.get("LAYERBITMAP"))
+                            bitmap_bytes = (
+                                _read_sn_raw_block(fobj, bitmap_addr, file_size)
+                                if bitmap_addr > 0
+                                else b""
+                            )
+                            hasher.update(
+                                f"LAYER:{layer_key}:{protocol}:{len(bitmap_bytes)}\n".encode("utf-8")
+                            )
+                            hasher.update(bitmap_bytes)
+                            hasher.update(b"\n")
+                        else:
+                            hasher.update(f"LAYER:{layer_key}:EMPTY\n".encode("utf-8"))
+                else:
+                    data_addr = _parse_sn_int(page_meta.get("DATA"))
+                    data_bytes = (
+                        _read_sn_raw_block(fobj, data_addr, file_size)
+                        if data_addr > 0
+                        else b""
+                    )
+                    hasher.update(f"DATA:{len(data_bytes)}\n".encode("utf-8"))
+                    hasher.update(data_bytes)
+                    hasher.update(b"\n")
+
+                fingerprints.append(hasher.hexdigest())
+
+            return fingerprints
+    except Exception:
+        return []
 
 
 def hash_pixmap_for_cache(pixmap) -> str:
@@ -1623,13 +1965,31 @@ def prepare_edit_preview_payload(
 
     edit_data = load_edit_regions(target_note) or {}
     saved_custom_name = sanitize_note_filename_stem(str(edit_data.get("custom_note_name", "")))
-    saved_custom_folder = str(edit_data.get("custom_obsidian_folder", "")).strip()
-    default_name = default_safe_name(target_note) if target_notebook else target_note.stem
-    default_obsidian_folder = (
-        str(target_notebook.get("obsidian_note_folder", "")).strip()
-        if target_notebook
+
+    raw_vault_cfg = str(config.get("vault_dir", "")).strip()
+    has_default_vault = bool(raw_vault_cfg and not is_placeholder_path(raw_vault_cfg))
+
+    if target_notebook is not None:
+        effective_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
+        exposed_vault_dir = str(effective_vault)
+        try:
+            rel_default = OBSIDIAN_NOTE_DIR.expanduser().resolve().relative_to(effective_vault).as_posix()
+            default_obsidian_folder = "." if rel_default == "." else rel_default
+        except ValueError:
+            default_obsidian_folder = str(target_notebook.get("obsidian_note_folder", "")).strip()
+    else:
+        effective_vault = VAULT_DIR if has_default_vault else Path.home()
+        exposed_vault_dir = str(VAULT_DIR) if has_default_vault else ""
+        default_obsidian_folder = ""
+
+    raw_saved_folder = str(edit_data.get("custom_obsidian_folder", "")).strip()
+    saved_custom_folder = (
+        _resolve_custom_folder_within_vault(raw_saved_folder, effective_vault) or ""
+        if raw_saved_folder
         else ""
     )
+
+    default_name = default_safe_name(target_note) if target_notebook else target_note.stem
 
     return {
         "note_path": str(target_note.expanduser().resolve()),
@@ -1638,7 +1998,7 @@ def prepare_edit_preview_payload(
         "custom_note_name": saved_custom_name,
         "default_obsidian_folder": default_obsidian_folder,
         "custom_obsidian_folder": saved_custom_folder,
-        "vault_dir": str(VAULT_DIR),
+        "vault_dir": exposed_vault_dir,
         "folder_name": str(target_notebook.get("name", "")) if target_notebook else (folder_name or ""),
         "edit_regions_path": str(edit_regions_path(target_note)),
         "pages": pages_payload,
@@ -1672,6 +2032,7 @@ Drawings:
 If there is a drawing, write [drawing visible] and a short neutral label if obvious.
 Do not invent details.
 
+If the page is blank or contains only empty template lines/grids with no handwritten text, return an empty response.
 Do not invent missing content.
 Do not summarize.
 Return only the transcription."""
@@ -1698,11 +2059,6 @@ def mistral_ocr_pdf(pdf_file: Path, image_dir: Path, obsidian_image_folder: str)
         },
         "include_image_base64": True,
     }
-
-    effective_custom_instruction = compose_custom_ocr_instruction()
-    if effective_custom_instruction:
-        payload["document_annotation_prompt"] = effective_custom_instruction
-        payload["document_annotation_format"] = {"type": "text"}
 
     response = requests.post(
         "https://api.mistral.ai/v1/ocr",
@@ -1777,6 +2133,7 @@ Rules:
 - Keep the original language, spelling, wording, headings, bullet lists, and meaningful line breaks exactly as written.
 - Convert tables to Markdown tables (never use HTML tables).
 - Transcribe clear mathematical notation accurately without guessing.
+- If the page is blank or contains only empty template lines/grids with no handwritten text, return an empty response. Never invent or fabricate content.
 - Do not add any introduction, explanation, commentary, or summary.
 - Return ONLY the transcribed Markdown text."""
 
@@ -1788,11 +2145,21 @@ Return ONLY valid JSON:
 {"visuals": [{"id": "VISUAL_1", "box_2d": [ymin, xmin, ymax, xmax], "anchor_before": "", "anchor_after": ""}]}"""
 
 THINK_BLOCK_PATTERN = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.IGNORECASE | re.DOTALL)
+MODERN_OLLAMA_VLM_PREFIXES = ("qwen3.5", "qwen3-vl", "gemma4", "gemma-4")
 
 
 def is_qwen3_vl_model(model_name: str | None = None) -> bool:
     candidate = (model_name if model_name is not None else LOCAL_OLLAMA_MODEL).strip().lower()
     return "qwen3-vl" in candidate
+
+
+def is_modern_ollama_vlm_model(model_name: str | None = None) -> bool:
+    """
+    Return True for modern native-vision Ollama VLMs (e.g. qwen3.5:9b, qwen3-vl:8b-instruct,
+    gemma4:12b) that should use /api/chat with `"think": False` and the clean Markdown prompt.
+    """
+    candidate = (model_name if model_name is not None else LOCAL_OLLAMA_MODEL).strip().lower()
+    return any(token in candidate for token in MODERN_OLLAMA_VLM_PREFIXES)
 
 
 def is_qwen3_vl_thinking_model(model_name: str | None = None) -> bool:
@@ -1801,15 +2168,54 @@ def is_qwen3_vl_thinking_model(model_name: str | None = None) -> bool:
 
 
 def should_run_qwen_visual_fallback(model_name: str | None = None) -> bool:
-    return bool(HYBRID_QWEN_VISUAL_FALLBACK) and is_qwen3_vl_model(model_name)
+    return bool(HYBRID_QWEN_VISUAL_FALLBACK) and is_modern_ollama_vlm_model(model_name)
 
 
 def resolve_local_ollama_prompt(model_name: str | None = None) -> str:
-    base_prompt = QWEN3_VL_OCR_PROMPT if is_qwen3_vl_model(model_name) else LOCAL_OLLAMA_PROMPT
+    base_prompt = (
+        QWEN3_VL_OCR_PROMPT if is_modern_ollama_vlm_model(model_name) else LOCAL_OLLAMA_PROMPT
+    )
     effective_custom_instruction = compose_custom_ocr_instruction()
     if effective_custom_instruction:
         return f"{base_prompt}\n\nAdditional user instructions:\n{effective_custom_instruction}"
     return base_prompt
+
+
+def detect_ocr_repetition_loop(text: str, done_reason: str | None = None) -> str | None:
+    """
+    Detect likely VLM repetition loops or token-limit truncation so Supsidian can
+    retry a problematic page with an optional fallback Ollama model (e.g. gemma4:12b).
+    """
+    if str(done_reason or "").strip().lower() == "length":
+        return "hit token limit (done_reason=length)"
+
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    non_empty_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    consecutive_repeats = 1
+    for idx in range(1, len(non_empty_lines)):
+        current = non_empty_lines[idx]
+        if len(current) >= 4 and current == non_empty_lines[idx - 1]:
+            consecutive_repeats += 1
+            if consecutive_repeats >= 4:
+                return "consecutive repeated line loop"
+        else:
+            consecutive_repeats = 1
+
+    if len(non_empty_lines) >= 12:
+        unique_ratio = len(set(non_empty_lines)) / len(non_empty_lines)
+        if unique_ratio < 0.35:
+            return "high line repetition ratio"
+
+    if len(cleaned) >= 60:
+        tail = cleaned[-500:]
+        match = re.search(r"(.{10,80}?)\1{4,}", tail, flags=re.DOTALL)
+        if match and match.group(1).strip():
+            return "repeating tail loop"
+
+    return None
 
 
 def local_ollama_chat_url(url: str | None = None) -> str:
@@ -1900,9 +2306,11 @@ def preprocess_local_ollama_page_image_bytes(
                 if (crop_box[2] - crop_box[0]) >= 32 and (crop_box[3] - crop_box[1]) >= 32:
                     gray = gray.crop(crop_box)
 
-            # Pull faint gray template/paper noise (>= 238) to pure white and
-            # boost contrast + sharpness on handwriting strokes.
-            cleaned = ImageOps.autocontrast(gray, cutoff=0)
+            # Pull faint gray template/paper noise (>= 238) to pure white BEFORE
+            # autocontrast so light background noise is never stretched to black,
+            # then boost contrast + sharpness on handwriting strokes.
+            cleaned = gray.point(lambda p: 255 if p >= 238 else p)
+            cleaned = ImageOps.autocontrast(cleaned, cutoff=0)
             cleaned = cleaned.point(lambda p: 255 if p >= 238 else p)
             cleaned = ImageEnhance.Contrast(cleaned).enhance(1.22)
             cleaned = ImageEnhance.Sharpness(cleaned).enhance(1.35)
@@ -2014,7 +2422,7 @@ def unload_local_ollama_model_via_api(model_name: str | None = None) -> bool:
         return False
 
     try:
-        if is_qwen3_vl_model(target_model):
+        if is_modern_ollama_vlm_model(target_model):
             endpoint = local_ollama_chat_url(LOCAL_OLLAMA_URL)
             payload: dict[str, object] = {
                 "model": target_model,
@@ -2054,10 +2462,161 @@ def unload_local_ollama_model_via_api(model_name: str | None = None) -> bool:
         return False
 
 
+def _post_ollama_ocr_request(
+    model_name: str,
+    prompt_text: str,
+    encoded_image: str,
+    ollama_options: dict[str, object],
+    page_number: int,
+    total_pages: int,
+    strip_tag: str,
+    img_w: int,
+    img_h: int,
+    orig_w: int,
+    orig_h: int,
+) -> tuple[str, object, object, object]:
+    """
+    Send a single page/strip OCR request to Ollama and return
+    `(cleaned_markdown, done_reason, prompt_eval_count, eval_count)`.
+    Modern VLMs (qwen3.5, qwen3-vl, gemma4) use `/api/chat` with `"think": False`.
+    """
+    use_modern_chat = is_modern_ollama_vlm_model(model_name)
+    if use_modern_chat:
+        request_url = local_ollama_chat_url(LOCAL_OLLAMA_URL)
+        payload: dict[str, object] = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt_text,
+                    "images": [encoded_image],
+                }
+            ],
+            "stream": False,
+            "think": False,
+            "options": ollama_options,
+        }
+    else:
+        request_url = LOCAL_OLLAMA_URL
+        payload = {
+            "model": model_name,
+            "prompt": prompt_text,
+            "stream": False,
+            "images": [encoded_image],
+            "options": ollama_options,
+        }
+
+    page_started = time.monotonic()
+    try:
+        response = requests.post(
+            request_url,
+            headers={"Connection": "close"},
+            json=payload,
+            timeout=(10, LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS),
+        )
+    except requests.Timeout as exc:
+        raise RuntimeError(
+            f"Ollama timed out after {LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS}s "
+            f"on page {page_number} (model='{model_name}')."
+        ) from exc
+    except requests.ConnectionError as exc:
+        raise RuntimeError(
+            f"Could not connect to Ollama at {request_url}. "
+            "Start Ollama, then ensure the model is installed with: "
+            f"ollama pull {model_name}"
+        ) from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Ollama request failed for page {page_number}: {exc}"
+        ) from exc
+    page_elapsed = time.monotonic() - page_started
+
+    if not response.ok:
+        detail = response.text.strip()
+        lower_detail = detail.lower()
+        if response.status_code == 400 and "context" in lower_detail:
+            raise RuntimeError(
+                f"Ollama context overflow on page {page_number}: {detail}. "
+                "Increase local_ollama_num_ctx."
+            )
+        if response.status_code == 404 or (
+            "model" in lower_detail
+            and any(
+                message in lower_detail
+                for message in ("not found", "unavailable", "does not exist", "unknown")
+            )
+        ):
+            raise RuntimeError(
+                f"Ollama model '{model_name}' is missing or unavailable. "
+                f"Run: ollama pull {model_name}"
+            )
+        raise RuntimeError(
+            f"Ollama returned HTTP {response.status_code} for page {page_number}: {detail}"
+        )
+
+    try:
+        response_data = response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Ollama returned invalid JSON for page {page_number}: {response.text}"
+        ) from exc
+
+    prompt_eval_count = response_data.get("prompt_eval_count")
+    eval_count = response_data.get("eval_count")
+    done_reason = response_data.get("done_reason")
+    log(
+        f"Ollama OCR page {page_number}/{total_pages}{strip_tag} finished in {page_elapsed:.1f}s "
+        f"(model={model_name}, prompt_eval_count={prompt_eval_count}, "
+        f"eval_count={eval_count}, done_reason={done_reason}, "
+        f"image={img_w}x{img_h} [orig={orig_w}x{orig_h}])"
+    )
+
+    message_obj = response_data.get("message") if use_modern_chat else None
+    if use_modern_chat:
+        page_markdown = (
+            message_obj.get("content")
+            if isinstance(message_obj, dict)
+            else response_data.get("response")
+        )
+    else:
+        page_markdown = response_data.get("response")
+
+    if not isinstance(page_markdown, str):
+        raise RuntimeError(
+            f"Ollama did not return OCR text for page {page_number}: "
+            f"{json.dumps(response_data)}"
+        )
+
+    cleaned_markdown = strip_thinking_blocks(page_markdown)
+    if not cleaned_markdown:
+        thinking_text = (
+            message_obj.get("thinking")
+            if isinstance(message_obj, dict)
+            else response_data.get("thinking")
+        )
+        has_thinking = isinstance(thinking_text, str) and bool(thinking_text.strip())
+        eval_count_int = eval_count if isinstance(eval_count, int) else 0
+        hit_length = str(done_reason or "").strip().lower() == "length"
+        if eval_count_int > 0 or has_thinking or hit_length:
+            suggestion = (
+                " Use 'qwen3.5:9b' or 'qwen3-vl:8b-instruct' instead of 'qwen3-vl:8b' to avoid thinking-only output."
+                if is_qwen3_vl_thinking_model(model_name)
+                else " Use a non-thinking instruct model or increase local_ollama_num_predict."
+            )
+            raise RuntimeError(
+                f"Ollama returned empty OCR content on page {page_number} after generating "
+                f"{eval_count_int} token(s) (done_reason={done_reason}, model='{model_name}'). "
+                f"The model spent its output tokens in thinking mode.{suggestion}"
+            )
+
+    return cleaned_markdown, done_reason, prompt_eval_count, eval_count
+
+
 def ollama_ocr_selected_pdf_pages(
     pdf_file: Path,
     page_numbers: list[int],
     edit_regions_by_page: dict[int, list[dict]] | None = None,
+    blank_pages: set[int] | None = None,
 ) -> dict[int, str]:
     if not page_numbers:
         return {}
@@ -2071,6 +2630,7 @@ def ollama_ocr_selected_pdf_pages(
 
     render_scale = 200 / 72
     selected_pages = sorted(set(page_numbers))
+    known_blank_pages = set(blank_pages or ())
     page_transcriptions: dict[int, str] = {}
 
     try:
@@ -2117,14 +2677,21 @@ def ollama_ocr_selected_pdf_pages(
                 if page_regions:
                     raw_page_bytes = mask_page_image_bytes_for_ocr(raw_page_bytes, page_regions)
 
-                if LOCAL_OLLAMA_SKIP_BLANK_PAGES and is_page_blank_locally(raw_page_bytes):
-                    log(f"Local Ollama OCR: skipped blank page {page_number} locally.")
+                if LOCAL_OLLAMA_SKIP_BLANK_PAGES and (
+                    page_number in known_blank_pages or is_page_blank_locally(raw_page_bytes)
+                ):
+                    reason = " (no strokes on note layer)" if page_number in known_blank_pages else ""
+                    log(f"Local Ollama OCR: skipped blank page {page_number} locally{reason}.")
                     page_transcriptions[page_number] = ""
                     continue
 
                 processed_page_bytes, processed_size = preprocess_local_ollama_page_image_bytes(
                     raw_page_bytes
                 )
+                if LOCAL_OLLAMA_SKIP_BLANK_PAGES and is_page_blank_locally(processed_page_bytes):
+                    log(f"Local Ollama OCR: skipped blank page {page_number} locally after preprocessing.")
+                    page_transcriptions[page_number] = ""
+                    continue
                 img_w = processed_size[0] or pixmap.width
                 img_h = processed_size[1] or pixmap.height
 
@@ -2145,7 +2712,6 @@ def ollama_ocr_selected_pdf_pages(
                         f"splitting tall page ({img_w}x{img_h}) into {len(image_strips)} horizontal strips."
                     )
 
-                use_qwen_chat = is_qwen3_vl_model(LOCAL_OLLAMA_MODEL)
                 base_prompt = resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL)
                 effective_prompt = (
                     build_local_ollama_prompt_with_pdf_text_hint(base_prompt, embedded_pdf_text)
@@ -2158,148 +2724,91 @@ def ollama_ocr_selected_pdf_pages(
                     "repeat_penalty": LOCAL_OLLAMA_REPEAT_PENALTY,
                     "temperature": 0.0,
                 }
+                fallback_model = (
+                    LOCAL_OLLAMA_FALLBACK_MODEL.strip()
+                    if LOCAL_OLLAMA_FALLBACK_MODEL
+                    and LOCAL_OLLAMA_FALLBACK_MODEL.strip() != LOCAL_OLLAMA_MODEL
+                    else ""
+                )
 
                 strip_outputs: list[str] = []
                 for strip_index, strip_bytes in enumerate(image_strips, start=1):
+                    if (
+                        len(image_strips) > 1
+                        and LOCAL_OLLAMA_SKIP_BLANK_PAGES
+                        and is_page_blank_locally(strip_bytes)
+                    ):
+                        log(
+                            f"Local Ollama OCR page {page_number}/{len(document)} "
+                            f"strip {strip_index}/{len(image_strips)}: skipped blank strip locally."
+                        )
+                        continue
                     encoded_image = base64.b64encode(strip_bytes).decode("ascii")
                     strip_prompt = effective_prompt
                     if len(image_strips) > 1 and embedded_pdf_text:
                         strip_prompt = build_local_ollama_prompt_with_pdf_text_hint(
                             base_prompt, embedded_pdf_text
                         )
-
-                    if use_qwen_chat:
-                        request_url = local_ollama_chat_url(LOCAL_OLLAMA_URL)
-                        payload = {
-                            "model": LOCAL_OLLAMA_MODEL,
-                            "messages": [
-                                {
-                                    "role": "user",
-                                    "content": strip_prompt,
-                                    "images": [encoded_image],
-                                }
-                            ],
-                            "stream": False,
-                            "think": False,
-                            "options": ollama_options,
-                        }
-                    else:
-                        request_url = LOCAL_OLLAMA_URL
-                        payload = {
-                            "model": LOCAL_OLLAMA_MODEL,
-                            "prompt": strip_prompt,
-                            "stream": False,
-                            "images": [encoded_image],
-                            "options": ollama_options,
-                        }
-
-                    page_started = time.monotonic()
-                    try:
-                        response = requests.post(
-                            request_url,
-                            headers={"Connection": "close"},
-                            json=payload,
-                            timeout=(10, LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS),
-                        )
-                    except requests.Timeout as exc:
-                        raise RuntimeError(
-                            f"Ollama timed out after {LOCAL_OLLAMA_PAGE_TIMEOUT_SECONDS}s "
-                            f"on page {page_number} (model='{LOCAL_OLLAMA_MODEL}')."
-                        ) from exc
-                    except requests.ConnectionError as exc:
-                        raise RuntimeError(
-                            f"Could not connect to Ollama at {request_url}. "
-                            "Start Ollama, then ensure the model is installed with: "
-                            f"ollama pull {LOCAL_OLLAMA_MODEL}"
-                        ) from exc
-                    except requests.RequestException as exc:
-                        raise RuntimeError(
-                            f"Ollama request failed for page {page_number}: {exc}"
-                        ) from exc
-                    page_elapsed = time.monotonic() - page_started
-
-                    if not response.ok:
-                        detail = response.text.strip()
-                        lower_detail = detail.lower()
-                        if response.status_code == 400 and "context" in lower_detail:
-                            raise RuntimeError(
-                                f"Ollama context overflow on page {page_number}: {detail}. "
-                                "Increase local_ollama_num_ctx."
-                            )
-                        if response.status_code == 404 or (
-                            "model" in lower_detail
-                            and any(
-                                message in lower_detail
-                                for message in ("not found", "unavailable", "does not exist", "unknown")
-                            )
-                        ):
-                            raise RuntimeError(
-                                f"Ollama model '{LOCAL_OLLAMA_MODEL}' is missing or unavailable. "
-                                f"Run: ollama pull {LOCAL_OLLAMA_MODEL}"
-                            )
-                        raise RuntimeError(
-                            f"Ollama returned HTTP {response.status_code} for page {page_number}: {detail}"
-                        )
-
-                    try:
-                        response_data = response.json()
-                    except ValueError as exc:
-                        raise RuntimeError(
-                            f"Ollama returned invalid JSON for page {page_number}: {response.text}"
-                        ) from exc
-
-                    prompt_eval_count = response_data.get("prompt_eval_count")
-                    eval_count = response_data.get("eval_count")
-                    done_reason = response_data.get("done_reason")
                     strip_tag = (
                         f" strip {strip_index}/{len(image_strips)}"
                         if len(image_strips) > 1
                         else ""
                     )
-                    log(
-                        f"Ollama OCR page {page_number}/{len(document)}{strip_tag} finished in {page_elapsed:.1f}s "
-                        f"(model={LOCAL_OLLAMA_MODEL}, prompt_eval_count={prompt_eval_count}, "
-                        f"eval_count={eval_count}, done_reason={done_reason}, "
-                        f"image={img_w}x{img_h} [orig={pixmap.width}x{pixmap.height}])"
+
+                    cleaned_markdown, done_reason, _prompt_eval, _eval = _post_ollama_ocr_request(
+                        LOCAL_OLLAMA_MODEL,
+                        strip_prompt,
+                        encoded_image,
+                        ollama_options,
+                        page_number,
+                        len(document),
+                        strip_tag,
+                        img_w,
+                        img_h,
+                        pixmap.width,
+                        pixmap.height,
                     )
 
-                    message_obj = response_data.get("message") if use_qwen_chat else None
-                    if use_qwen_chat:
-                        page_markdown = (
-                            message_obj.get("content")
-                            if isinstance(message_obj, dict)
-                            else response_data.get("response")
-                        )
-                    else:
-                        page_markdown = response_data.get("response")
-
-                    if not isinstance(page_markdown, str):
-                        raise RuntimeError(
-                            f"Ollama did not return OCR text for page {page_number}: "
-                            f"{json.dumps(response_data)}"
-                        )
-
-                    cleaned_markdown = strip_thinking_blocks(page_markdown)
-                    if not cleaned_markdown:
-                        thinking_text = (
-                            message_obj.get("thinking")
-                            if isinstance(message_obj, dict)
-                            else response_data.get("thinking")
-                        )
-                        has_thinking = isinstance(thinking_text, str) and bool(thinking_text.strip())
-                        eval_count_int = eval_count if isinstance(eval_count, int) else 0
-                        hit_length = str(done_reason or "").strip().lower() == "length"
-                        if eval_count_int > 0 or has_thinking or hit_length:
-                            suggestion = (
-                                " Use 'qwen3-vl:8b-instruct' instead of 'qwen3-vl:8b' to avoid thinking-only output."
-                                if is_qwen3_vl_thinking_model(LOCAL_OLLAMA_MODEL)
-                                else " Use a non-thinking instruct model or increase local_ollama_num_predict."
+                    if fallback_model:
+                        loop_reason = detect_ocr_repetition_loop(cleaned_markdown, done_reason)
+                        if loop_reason is not None:
+                            log(
+                                f"Ollama OCR page {page_number}/{len(document)}{strip_tag}: "
+                                f"detected {loop_reason} with '{LOCAL_OLLAMA_MODEL}'; "
+                                f"unloading primary model and retrying with fallback '{fallback_model}'."
                             )
-                            raise RuntimeError(
-                                f"Ollama returned empty OCR content on page {page_number} after generating "
-                                f"{eval_count_int} token(s) (done_reason={done_reason}, model='{LOCAL_OLLAMA_MODEL}'). "
-                                f"The model spent its output tokens in thinking mode.{suggestion}"
+                            unload_local_ollama_model_via_api(LOCAL_OLLAMA_MODEL)
+                            fallback_base_prompt = resolve_local_ollama_prompt(fallback_model)
+                            fallback_prompt = (
+                                build_local_ollama_prompt_with_pdf_text_hint(
+                                    fallback_base_prompt, embedded_pdf_text
+                                )
+                                if embedded_pdf_text
+                                else fallback_base_prompt
                             )
+                            try:
+                                fallback_markdown, _fb_done, _fb_pe, _fb_ev = _post_ollama_ocr_request(
+                                    fallback_model,
+                                    fallback_prompt,
+                                    encoded_image,
+                                    ollama_options,
+                                    page_number,
+                                    len(document),
+                                    strip_tag,
+                                    img_w,
+                                    img_h,
+                                    pixmap.width,
+                                    pixmap.height,
+                                )
+                                if fallback_markdown:
+                                    cleaned_markdown = fallback_markdown
+                            except Exception as exc:
+                                log(
+                                    f"Ollama fallback model '{fallback_model}' failed on page {page_number}{strip_tag}: "
+                                    f"{exc}. Keeping primary output."
+                                )
+                            finally:
+                                unload_local_ollama_model_via_api(fallback_model)
 
                     if cleaned_markdown:
                         strip_outputs.append(cleaned_markdown)
@@ -2560,13 +3069,22 @@ def incremental_ollama_page_transcriptions(
 
     # When an existing Obsidian note is already present on disk, keep page-hash
     # baselines across minor settings/version fingerprint updates as long as the
-    # provider and Ollama model did not change. Switching models (e.g. olmocr2 ->
-    # qwen3-vl:8b) cleanly invalidates the cache so pages are reprocessed.
+    # provider, Ollama model, and custom OCR instructions did not change.
+    current_custom_instruction = compose_custom_ocr_instruction()
+    current_custom_instruction_hash = hashlib.sha256(
+        current_custom_instruction.encode("utf-8")
+    ).hexdigest()
+    cached_custom_instruction_hash = cache.get("custom_ocr_instruction_hash")
+    custom_instruction_matches = (
+        (cached_custom_instruction_hash is None and not current_custom_instruction)
+        or (cached_custom_instruction_hash == current_custom_instruction_hash)
+    )
     cached_provider = cache.get("provider")
     cached_model = cache.get("model")
     same_provider_and_model = (
         (not cached_provider or cached_provider == provider)
         and (not cached_model or cached_model == LOCAL_OLLAMA_MODEL)
+        and custom_instruction_matches
     )
     effective_cached_fingerprint = (
         fingerprint
@@ -2584,18 +3102,35 @@ def incremental_ollama_page_transcriptions(
         cached_fingerprint=effective_cached_fingerprint,
     )
     reconciliation["edit_regions_by_page"] = edit_regions_by_page
+    blank_note_pages = (
+        detect_blank_note_pages(note_file, expected_page_count=len(current_page_hashes))
+        if LOCAL_OLLAMA_SKIP_BLANK_PAGES
+        else set()
+    )
+    reconciliation["blank_note_pages"] = sorted(blank_note_pages)
     pages_to_ocr = reconciliation["changed_pages"]
-    if pages_to_ocr:
+    skipped_blank_note_pages = [p for p in pages_to_ocr if p in blank_note_pages]
+    ocr_target_pages = [p for p in pages_to_ocr if p not in blank_note_pages]
+    new_page_markdown: dict[int, str] = {}
+    for blank_page_number in skipped_blank_note_pages:
+        log(
+            f"Local Ollama OCR: skipped blank page {blank_page_number} locally "
+            "(no strokes on note layer)."
+        )
+        new_page_markdown[blank_page_number] = ""
+    if ocr_target_pages:
         if edit_regions_by_page:
-            new_page_markdown = ollama_ocr_selected_pdf_pages(
-                pdf_file,
-                pages_to_ocr,
-                edit_regions_by_page=edit_regions_by_page,
+            new_page_markdown.update(
+                ollama_ocr_selected_pdf_pages(
+                    pdf_file,
+                    ocr_target_pages,
+                    edit_regions_by_page=edit_regions_by_page,
+                )
             )
         else:
-            new_page_markdown = ollama_ocr_selected_pdf_pages(pdf_file, pages_to_ocr)
-    else:
-        new_page_markdown = {}
+            new_page_markdown.update(
+                ollama_ocr_selected_pdf_pages(pdf_file, ocr_target_pages)
+            )
 
     page_transcriptions: list[str] = []
     updated_pages: list[dict] = []
@@ -2635,6 +3170,7 @@ def incremental_ollama_page_transcriptions(
             }
         )
 
+    note_page_fingerprints = compute_note_page_fingerprints(note_file)
     cache_data = {
         "schema_version": PAGE_CACHE_SCHEMA_VERSION,
         "note_path": str(note_file.expanduser().resolve()),
@@ -2642,6 +3178,9 @@ def incremental_ollama_page_transcriptions(
         "ocr_fingerprint": fingerprint,
         "provider": provider,
         "model": LOCAL_OLLAMA_MODEL,
+        "custom_ocr_instruction_hash": current_custom_instruction_hash,
+        "note_page_fingerprint_version": NOTE_PAGE_FINGERPRINT_VERSION,
+        "note_page_fingerprints": note_page_fingerprints,
         "updated_at": updated_at,
         "pages": updated_pages,
         "last_run": {
@@ -3474,6 +4013,9 @@ def extract_qwen_fallback_visuals_for_pages(
             page = document[page_number - 1]
             pixmap = render_ollama_page_pixmap(page, dpi=PAGE_HASH_DPI)
             page_image_bytes = pixmap.tobytes("png")
+            if LOCAL_OLLAMA_SKIP_BLANK_PAGES and is_page_blank_locally(page_image_bytes):
+                log(f"Qwen3-VL visual fallback: skipped blank page {page_number} locally.")
+                continue
             detected = qwen_detect_page_visuals(page_image_bytes, page_number)
             if not detected:
                 continue
@@ -3588,6 +4130,29 @@ def hybrid_marker_olmocr_pdf(
             placed_count += manual_count
 
         marker_pages_to_process = [p for p in all_changed_pages if p not in edit_regions_by_page]
+        if marker_pages_to_process and LOCAL_OLLAMA_SKIP_BLANK_PAGES:
+            blank_pages_for_visuals: set[int] = set(reconciliation.get("blank_note_pages") or ())
+            remaining_for_blank_check = [
+                p for p in marker_pages_to_process if p not in blank_pages_for_visuals
+            ]
+            if remaining_for_blank_check:
+                blank_pages_for_visuals.update(
+                    detect_blank_pdf_pages(pdf_file, remaining_for_blank_check)
+                )
+            for blank_page in [p for p in marker_pages_to_process if p in blank_pages_for_visuals]:
+                log(
+                    f"Hybrid Marker + Ollama: skipped blank page {blank_page} locally "
+                    "for Marker and visual fallback."
+                )
+                remove_stale_page_visual_files(
+                    extracted_visual_dir,
+                    blank_page,
+                    page_transcriptions,
+                )
+            marker_pages_to_process = [
+                p for p in marker_pages_to_process if p not in blank_pages_for_visuals
+            ]
+
         if marker_pages_to_process and should_unload_before_marker:
             log("Hybrid Marker + Ollama: unloading Ollama model before starting Marker (keep_alive=0)")
             unload_local_ollama_model_via_api(LOCAL_OLLAMA_MODEL)
@@ -4376,8 +4941,8 @@ def is_page_blank_locally(
     min_ink_ratio: float = 0.0003,
 ) -> bool:
     """
-    Detect blank or near-blank pages locally so empty pages are never uploaded
-    to external cloud OCR providers.
+    Detect blank or near-blank pages locally so empty pages are skipped before
+    both local Ollama OCR and external cloud OCR uploads.
     """
     try:
         from PIL import Image
@@ -4397,6 +4962,104 @@ def is_page_blank_locally(
             return (non_white_pixels / float(width * height)) < min_ink_ratio
     except Exception:
         return False
+
+
+def detect_blank_note_pages(
+    note_file: Path | None,
+    expected_page_count: int | None = None,
+    white_threshold: int = CLOUD_VISUAL_WHITE_THRESHOLD,
+    min_ink_pixels: int = 32,
+) -> set[int]:
+    """
+    Detect blank pages in a Supernote `.note` file by rendering only the
+    foreground stroke/text layers (`BGLAYER` hidden) via `supernotelib`.
+
+    This reliably catches blank pages that use ruled, grid, or custom templates
+    whose background lines would otherwise look like non-white ink in the
+    flattened PDF. Returns a set of 1-based blank page numbers, or `set()` on any
+    unsupported/non-note input or decode failure so callers safely fall back to
+    rendered-PDF pixel checks.
+    """
+    if note_file is None or note_file.suffix.lower() != ".note" or not note_file.exists():
+        return set()
+
+    try:
+        import supernotelib
+        from supernotelib import converter as sn_converter
+        from PIL import Image
+    except ImportError:
+        return set()
+
+    blank_pages: set[int] = set()
+    try:
+        notebook = supernotelib.load_notebook(str(note_file), policy="loose")
+        total_pages = notebook.get_total_pages()
+        if expected_page_count is not None and total_pages != expected_page_count:
+            return set()
+
+        image_converter = sn_converter.ImageConverter(notebook)
+        vo_no_bg = sn_converter.build_visibility_overlay(
+            background=sn_converter.VisibilityOverlay.INVISIBLE
+        )
+
+        for page_index in range(total_pages):
+            page = notebook.get_page(page_index)
+            if not page.is_layer_supported():
+                continue
+            rgba_image = image_converter.convert(page_index, visibility_overlay=vo_no_bg).convert("RGBA")
+            alpha_channel = rgba_image.getchannel("A")
+            if alpha_channel.getbbox() is None:
+                blank_pages.add(page_index + 1)
+                continue
+
+            white_bg = Image.new("RGB", rgba_image.size, (255, 255, 255))
+            white_bg.paste(rgba_image, mask=alpha_channel)
+            gray = white_bg.convert("L")
+            non_white_mask = gray.point(lambda pixel: 255 if pixel < white_threshold else 0)
+            if (
+                non_white_mask.getbbox() is None
+                or non_white_mask.histogram()[255] < min_ink_pixels
+            ):
+                blank_pages.add(page_index + 1)
+    except Exception:
+        return set()
+
+    return blank_pages
+
+
+def detect_blank_pdf_pages(pdf_file: Path, page_numbers: list[int]) -> set[int]:
+    """
+    Render the requested 1-based PDF pages locally and return the subset that
+    pass `is_page_blank_locally()`.
+    """
+    if not page_numbers:
+        return set()
+
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return set()
+
+    blank_pages: set[int] = set()
+    try:
+        document = fitz.open(pdf_file)
+    except Exception:
+        return set()
+
+    try:
+        total_pages = len(document)
+        for page_number in sorted(set(page_numbers)):
+            if page_number < 1 or page_number > total_pages:
+                continue
+            pixmap = render_ollama_page_pixmap(document[page_number - 1], dpi=PAGE_HASH_DPI)
+            if is_page_blank_locally(pixmap.tobytes("png")):
+                blank_pages.add(page_number)
+    except Exception:
+        return set()
+    finally:
+        document.close()
+
+    return blank_pages
 
 
 def prepare_cloud_upload_image_bytes(
@@ -4454,6 +5117,7 @@ def cloud_vlm_ocr_selected_pdf_pages(
     obsidian_image_folder: str,
     existing_page_transcriptions: list[str] | None = None,
     edit_regions_by_page: dict[int, list[dict]] | None = None,
+    blank_pages: set[int] | None = None,
 ) -> tuple[dict[int, str], dict[int, list[str]]]:
     if not page_numbers:
         return {}, {}
@@ -4471,6 +5135,7 @@ def cloud_vlm_ocr_selected_pdf_pages(
 
     render_scale = PAGE_HASH_DPI / 72
     selected_pages = sorted(set(page_numbers))
+    known_blank_pages = set(blank_pages or ())
     page_transcriptions: dict[int, str] = {}
     page_assets: dict[int, list[str]] = {}
 
@@ -4519,10 +5184,13 @@ def cloud_vlm_ocr_selected_pdf_pages(
                 else page_image_bytes
             )
 
-            if CLOUD_SKIP_BLANK_PAGES_LOCALLY and is_page_blank_locally(ocr_input_bytes):
+            if CLOUD_SKIP_BLANK_PAGES_LOCALLY and (
+                page_number in known_blank_pages or is_page_blank_locally(ocr_input_bytes)
+            ):
+                reason = " (no strokes on note layer)" if page_number in known_blank_pages else ""
                 log(
                     f"Cloud OCR privacy optimization: skipped blank page {page_number} locally "
-                    "without external upload"
+                    f"without external upload{reason}"
                 )
                 remove_stale_page_visual_files(
                     extracted_visual_dir,
@@ -4635,25 +5303,26 @@ def cloud_vlm_ocr_pdf(
             for ordered_page in reconciliation["ordered_pages"]
         ]
         if pages_to_ocr:
+            blank_note_pages = (
+                detect_blank_note_pages(note_file, expected_page_count=len(current_page_hashes))
+                if CLOUD_SKIP_BLANK_PAGES_LOCALLY
+                else set()
+            )
+            cloud_kwargs: dict[str, object] = {
+                "existing_page_transcriptions": reused_page_texts,
+            }
             if edit_regions_by_page:
-                new_page_markdown, new_page_assets = cloud_vlm_ocr_selected_pdf_pages(
-                    pdf_file,
-                    pages_to_ocr,
-                    selected_provider,
-                    extracted_visual_dir,
-                    obsidian_image_folder,
-                    existing_page_transcriptions=reused_page_texts,
-                    edit_regions_by_page=edit_regions_by_page,
-                )
-            else:
-                new_page_markdown, new_page_assets = cloud_vlm_ocr_selected_pdf_pages(
-                    pdf_file,
-                    pages_to_ocr,
-                    selected_provider,
-                    extracted_visual_dir,
-                    obsidian_image_folder,
-                    existing_page_transcriptions=reused_page_texts,
-                )
+                cloud_kwargs["edit_regions_by_page"] = edit_regions_by_page
+            if blank_note_pages:
+                cloud_kwargs["blank_pages"] = blank_note_pages
+            new_page_markdown, new_page_assets = cloud_vlm_ocr_selected_pdf_pages(
+                pdf_file,
+                pages_to_ocr,
+                selected_provider,
+                extracted_visual_dir,
+                obsidian_image_folder,
+                **cloud_kwargs,
+            )
         else:
             new_page_markdown, new_page_assets = ({}, {})
 
@@ -4708,6 +5377,7 @@ def cloud_vlm_ocr_pdf(
             page_transcriptions,
         )
 
+        note_page_fingerprints = compute_note_page_fingerprints(note_file)
         cache_data = {
             "schema_version": PAGE_CACHE_SCHEMA_VERSION,
             "note_path": str(note_file.expanduser().resolve()),
@@ -4716,6 +5386,8 @@ def cloud_vlm_ocr_pdf(
             "provider": selected_provider,
             "model": model,
             "visual_extraction": CLOUD_VISUAL_EXTRACTION_VERSION,
+            "note_page_fingerprint_version": NOTE_PAGE_FINGERPRINT_VERSION,
+            "note_page_fingerprints": note_page_fingerprints,
             "updated_at": updated_at,
             "pages": updated_pages,
             "last_run": {
@@ -4813,12 +5485,24 @@ def prepend_ocr_by_header(markdown_text: str, provider: str | None = None) -> st
     return f"{header_line}\n\n{remaining}\n"
 
 
-def build_no_ocr_markdown(note_file: Path, name: str, pdf_file: Path) -> str:
-    attachment_path = (
-        f"{ACTIVE_ATTACHMENT_FOLDER}/{name}/{pdf_file.name}"
-        if ACTIVE_ATTACHMENT_FOLDER
-        else pdf_file.name
-    )
+def build_no_ocr_markdown(
+    note_file: Path,
+    name: str,
+    pdf_file: Path,
+    obsidian_image_folder: str | None = None,
+) -> str:
+    if obsidian_image_folder is not None:
+        attachment_path = (
+            f"{obsidian_image_folder}/{pdf_file.name}"
+            if obsidian_image_folder
+            else pdf_file.name
+        )
+    else:
+        attachment_path = (
+            f"{ACTIVE_ATTACHMENT_FOLDER}/{name}/{pdf_file.name}"
+            if ACTIVE_ATTACHMENT_FOLDER
+            else pdf_file.name
+        )
     return (
         "---\n"
         f'title: "{name}"\n'
@@ -4950,8 +5634,9 @@ def process_note(note_file: Path) -> None:
     name = safe_name(note_file)
 
     md_file = resolve_note_markdown_path(note_file)
-    note_attachment_dir = PDF_DIR / name
-    obsidian_image_folder = f"{ACTIVE_ATTACHMENT_FOLDER}/{name}"
+    md_file.parent.mkdir(parents=True, exist_ok=True)
+    note_attachment_dir, obsidian_image_folder = resolve_note_attachment_targets(note_file, name)
+    note_attachment_dir.mkdir(parents=True, exist_ok=True)
     pdf_file = note_attachment_dir / f"{name}.pdf"
 
     log(f"Processing note: {note_file}")
@@ -4982,7 +5667,12 @@ def process_note(note_file: Path) -> None:
                     log(f"Preserved existing Markdown note (OCR disabled): {md_file}")
                 else:
                     progress_event("writing_markdown", note=str(note_file), note_name=name)
-                    final_markdown = build_no_ocr_markdown(note_file, name, pdf_file)
+                    final_markdown = build_no_ocr_markdown(
+                        note_file,
+                        name,
+                        pdf_file,
+                        obsidian_image_folder=obsidian_image_folder,
+                    )
                     write_text_atomically(md_file, final_markdown)
                     log(f"Markdown written: {md_file}")
                 progress_event("done", note=str(note_file), note_name=name)
@@ -5034,7 +5724,7 @@ def process_note(note_file: Path) -> None:
 
 ## Original PDF
 
-![[{ACTIVE_ATTACHMENT_FOLDER}/{name}/{name}.pdf]]
+![[{obsidian_image_folder}/{name}.pdf]]
 """
 
                 _sync_staged_attachments(staged_attachment_dir, note_attachment_dir)
@@ -5095,16 +5785,37 @@ def discover_syncable_files_in_source(source_dir: Path) -> list[Path]:
     return sorted(discovered.values())
 
 
-def select_note_files_in_source(
-    source_dir: Path,
-    note_file_filter: str | None = None,
-) -> list[Path]:
-    all_notes = discover_syncable_files_in_source(source_dir)
-    if note_file_filter is None or not str(note_file_filter).strip():
-        return all_notes
+def _normalize_note_file_filters(
+    note_file_filter: str | list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    if note_file_filter is None:
+        return []
+    raw_items = (
+        [note_file_filter]
+        if isinstance(note_file_filter, str)
+        else list(note_file_filter)
+    )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        cleaned = str(item).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return normalized
 
-    raw_target = str(note_file_filter).strip()
+
+def _select_single_note_file_in_source(
+    source_dir: Path,
+    all_notes: list[Path],
+    raw_filter: str,
+) -> list[Path]:
+    raw_target = raw_filter.strip()
+    if not raw_target:
+        return []
+
     candidate_raw_path = Path(raw_target).expanduser()
+    is_explicit_path = candidate_raw_path.is_absolute() or "/" in raw_target or "\\" in raw_target
     if not candidate_raw_path.exists():
         if raw_target.lower().endswith(".pdf.mark"):
             raw_target = raw_target[:-5]
@@ -5123,13 +5834,14 @@ def select_note_files_in_source(
     except OSError:
         resolved_target = None
 
+    notes_pool = list(all_notes)
     # If the user explicitly passed a .pdf path inside source_dir via --file, allow it even without .mark
     if resolved_target is not None and resolved_target.is_file() and resolved_target.suffix.lower() == ".pdf":
-        if is_path_inside(resolved_target, source_dir) and resolved_target not in all_notes:
-            all_notes = sorted([*all_notes, resolved_target])
+        if is_path_inside(resolved_target, source_dir) and resolved_target not in notes_pool:
+            notes_pool = sorted([*notes_pool, resolved_target])
 
     exact_matches: list[Path] = []
-    for note_file in all_notes:
+    for note_file in notes_pool:
         if resolved_target is not None:
             try:
                 if note_file.resolve() == resolved_target:
@@ -5147,18 +5859,43 @@ def select_note_files_in_source(
     if exact_matches:
         return exact_matches
 
+    if is_explicit_path:
+        return []
+
     return [
         note_file
-        for note_file in all_notes
+        for note_file in notes_pool
         if note_file.name.casefold() == target_folded
         or note_file.stem.casefold() == target_folded
     ]
 
 
-def scan_active_notebook_once(note_file_filter: str | None = None) -> int:
+def select_note_files_in_source(
+    source_dir: Path,
+    note_file_filter: str | list[str] | tuple[str, ...] | None = None,
+) -> list[Path]:
+    all_notes = discover_syncable_files_in_source(source_dir)
+    filters = _normalize_note_file_filters(note_file_filter)
+    if not filters:
+        return all_notes
+
+    selected: list[Path] = []
+    seen: set[Path] = set()
+    for flt in filters:
+        for matched in _select_single_note_file_in_source(source_dir, all_notes, flt):
+            if matched not in seen:
+                seen.add(matched)
+                selected.append(matched)
+    return selected
+
+
+def scan_active_notebook_once(
+    note_file_filter: str | list[str] | tuple[str, ...] | None = None,
+    batch_progress: dict | None = None,
+) -> int:
     """
-    Scan the Supernote source folder once (optionally restricted to a single .note file).
-    Returns the number of matching .note files inspected.
+    Scan the Supernote source folder once (optionally restricted to selected files).
+    Returns the number of matching `.note`/`.pdf`/`.mark` files inspected.
     """
     if OPEN_REQUIRES_OBSIDIAN_RUNNING and not is_obsidian_running():
         log("Obsidian is not running. Skipping.")
@@ -5168,15 +5905,16 @@ def scan_active_notebook_once(note_file_filter: str | None = None) -> int:
         raise SystemExit(f"Source folder not found: {SOURCE_DIR}")
 
     state = load_state()
-    note_files = select_note_files_in_source(SOURCE_DIR, note_file_filter)
-    explicit_single_file = bool(note_file_filter and str(note_file_filter).strip())
+    filters = _normalize_note_file_filters(note_file_filter)
+    note_files = select_note_files_in_source(SOURCE_DIR, filters if filters else None)
+    explicit_file_selection = bool(filters)
 
     for note_file in note_files:
         key = str(note_file)
         current_signature = note_state_signature(note_file)
         md_file = resolve_note_markdown_path(note_file)
 
-        if not explicit_single_file and state.get(key) == current_signature and md_file.exists():
+        if not explicit_file_selection and state.get(key) == current_signature and md_file.exists():
             continue
 
         log(f"Found new or changed note: {note_file}")
@@ -5184,6 +5922,16 @@ def scan_active_notebook_once(note_file_filter: str | None = None) -> int:
         if not is_file_stable(note_file, FILE_STABILITY_WAIT_SECONDS):
             log(f"Skipped unstable file, will try next run: {note_file}")
             continue
+
+        if batch_progress is not None and batch_progress.get("total", 0) > 1:
+            batch_progress["index"] = int(batch_progress.get("index", 0)) + 1
+            progress_event(
+                "batch_file",
+                file_index=batch_progress["index"],
+                file_count=batch_progress["total"],
+                note=str(note_file),
+                note_name=safe_name(note_file),
+            )
 
         try:
             stable_signature = note_state_signature(note_file)
@@ -5233,42 +5981,89 @@ def select_notebooks(folder_name: str | None = None) -> list[dict]:
 
 def scan_once(
     folder_name: str | None = None,
-    note_file_filter: str | None = None,
+    note_file_filter: str | list[str] | tuple[str, ...] | None = None,
 ) -> None:
     """
-    Scan all configured Supernote notebooks (or a single selected folder / file) once.
+    Scan all configured Supernote notebooks (or a single selected folder / selected files) once.
     """
     global _BATCH_OLLAMA_UNLOAD_DEFERRED, _BATCH_OLLAMA_USED
+    if OPEN_REQUIRES_OBSIDIAN_RUNNING and not is_obsidian_running():
+        log("Obsidian is not running. Skipping.")
+        return
+
     selected_notebooks = select_notebooks(folder_name)
+    filters = _normalize_note_file_filters(note_file_filter)
     total_matched_files = 0
     _BATCH_OLLAMA_UNLOAD_DEFERRED = True
     _BATCH_OLLAMA_USED = False
     try:
-        for index, notebook in enumerate(selected_notebooks, start=1):
-            use_notebook(notebook)
-            notebook_name = ACTIVE_NOTEBOOK.get("name", "Unnamed notebook")
-            log(f"Scanning notebook: {notebook_name}")
-            progress_event(
-                "scanning",
-                notebook=notebook_name,
-                notebook_index=index,
-                notebook_count=len(selected_notebooks),
-            )
-            if note_file_filter and str(note_file_filter).strip():
-                matched = scan_active_notebook_once(note_file_filter=note_file_filter)
-            else:
+        if filters:
+            matched_notebooks: list[tuple[dict, list[str]]] = []
+            matched_filters: set[str] = set()
+            total_batch_files = 0
+
+            for notebook in selected_notebooks:
+                use_notebook(notebook)
+                if not SOURCE_DIR.exists():
+                    continue
+                notebook_filters: list[str] = []
+                notebook_matched_paths: set[Path] = set()
+                for flt in filters:
+                    hits = select_note_files_in_source(SOURCE_DIR, flt)
+                    if hits:
+                        matched_filters.add(flt)
+                        notebook_filters.append(flt)
+                        notebook_matched_paths.update(hits)
+                if notebook_filters:
+                    matched_notebooks.append((notebook, notebook_filters))
+                    total_batch_files += len(notebook_matched_paths)
+
+            unmatched = [flt for flt in filters if flt not in matched_filters]
+            if unmatched:
+                missing_desc = ", ".join(f"'{item}'" for item in unmatched)
+                raise SystemExit(f"❌ Note file not found: {missing_desc}")
+
+            batch_progress = {"index": 0, "total": total_batch_files}
+            for index, (notebook, notebook_filters) in enumerate(matched_notebooks, start=1):
+                use_notebook(notebook)
+                notebook_name = ACTIVE_NOTEBOOK.get("name", "Unnamed notebook")
+                log(f"Scanning notebook: {notebook_name}")
+                progress_event(
+                    "scanning",
+                    notebook=notebook_name,
+                    notebook_index=index,
+                    notebook_count=len(matched_notebooks),
+                )
+                matched = scan_active_notebook_once(
+                    note_file_filter=notebook_filters,
+                    batch_progress=batch_progress,
+                )
+                if isinstance(matched, int):
+                    total_matched_files += matched
+        else:
+            for index, notebook in enumerate(selected_notebooks, start=1):
+                use_notebook(notebook)
+                notebook_name = ACTIVE_NOTEBOOK.get("name", "Unnamed notebook")
+                log(f"Scanning notebook: {notebook_name}")
+                progress_event(
+                    "scanning",
+                    notebook=notebook_name,
+                    notebook_index=index,
+                    notebook_count=len(selected_notebooks),
+                )
                 matched = scan_active_notebook_once()
-            if isinstance(matched, int):
-                total_matched_files += matched
+                if isinstance(matched, int):
+                    total_matched_files += matched
     finally:
-        was_used = _BATCH_OLLAMA_USED
+        was_used = _BATCH_OLLAMA_UNLOAD_DEFERRED and _BATCH_OLLAMA_USED
         _BATCH_OLLAMA_UNLOAD_DEFERRED = False
         _BATCH_OLLAMA_USED = False
         if was_used:
             unload_local_ollama_model_after_note()
 
-    if note_file_filter and str(note_file_filter).strip() and total_matched_files == 0:
-        raise SystemExit(f"❌ Note file not found: '{str(note_file_filter).strip()}'")
+    if filters and total_matched_files == 0:
+        missing_desc = ", ".join(f"'{item}'" for item in filters)
+        raise SystemExit(f"❌ Note file not found: {missing_desc}")
 
 
 # ------------------------------------------------------------
@@ -5836,7 +6631,13 @@ def diagnose() -> None:
     api_key_set = bool(os.environ.get("MISTRAL_API_KEY"))
     provider_supported = OCR_PROVIDER in SUPPORTED_OCR_PROVIDERS or is_ocr_disabled()
 
-    vault_configured = config_exists and not is_placeholder_path(str(VAULT_DIR))
+    raw_vault_cfg = str(config.get("vault_dir", "")).strip()
+    vault_configured = (
+        config_exists
+        and bool(raw_vault_cfg)
+        and not is_placeholder_path(raw_vault_cfg)
+        and not is_placeholder_path(str(VAULT_DIR))
+    )
     vault_exists = vault_configured and VAULT_DIR.exists()
 
     tool_configured = config_exists and not is_placeholder_path(str(SUPERNOTE_TOOL_PATH))
@@ -5958,15 +6759,23 @@ def diagnose() -> None:
             f"'{OCR_PROVIDER}' is not implemented yet",
         )
 
+    any_relative_folder = any(
+        not _is_explicit_absolute_or_tilde(str(nb.get("obsidian_note_folder", "")))
+        or not _is_explicit_absolute_or_tilde(str(nb.get("attachment_folder", "")))
+        for nb in NOTEBOOKS
+    ) or not NOTEBOOKS
+
     add_check(
-        "Obsidian vault is configured",
-        vault_configured,
-        str(VAULT_DIR) if vault_configured else "missing",
+        "Default Obsidian vault is configured",
+        vault_configured if any_relative_folder else True,
+        str(VAULT_DIR)
+        if vault_configured
+        else ("missing" if any_relative_folder else "optional (all folders use absolute paths)"),
     )
 
     if vault_configured:
         add_check(
-            "Obsidian vault exists",
+            "Default Obsidian vault exists",
             vault_exists,
             str(VAULT_DIR),
         )
@@ -6100,6 +6909,8 @@ def show_status() -> None:
     if OCR_PROVIDER in {"local_ollama", "hybrid_marker_olmocr"}:
         print(f"Ollama URL:       {LOCAL_OLLAMA_URL}")
         print(f"Ollama model:     {LOCAL_OLLAMA_MODEL}")
+        if LOCAL_OLLAMA_FALLBACK_MODEL:
+            print(f"Ollama fallback:  {LOCAL_OLLAMA_FALLBACK_MODEL}")
         print(f"Ollama num_ctx:   {LOCAL_OLLAMA_NUM_CTX}")
     if OCR_PROVIDER == "hybrid_marker_olmocr":
         marker_command_path = shutil.which(HYBRID_MARKER_COMMAND)
@@ -6212,6 +7023,19 @@ def _sync_output_snapshot(notebooks: list[dict] | None = None) -> dict:
                 except Exception:
                     files[str(file)] = "<unreadable>"
 
+        if SOURCE_DIR.exists():
+            for source_note in select_note_files_in_source(SOURCE_DIR):
+                try:
+                    resolved_md = resolve_note_markdown_path(source_note)
+                    if resolved_md.exists():
+                        stat = resolved_md.stat()
+                        files[str(resolved_md)] = {
+                            "mtime_ns": stat.st_mtime_ns,
+                            "size": stat.st_size,
+                        }
+                except Exception:
+                    pass
+
         snapshot["markdown_files"][name] = files
 
     return snapshot
@@ -6219,17 +7043,23 @@ def _sync_output_snapshot(notebooks: list[dict] | None = None) -> dict:
 
 def sync_now_with_summary(
     folder_name: str | None = None,
-    note_file_filter: str | None = None,
+    note_file_filter: str | list[str] | tuple[str, ...] | None = None,
 ) -> None:
     """
     Run a one-time sync and print a user-friendly summary for the GUI window.
     """
-    if note_file_filter and note_file_filter.strip():
-        file_label = Path(note_file_filter.strip()).name
+    filters = _normalize_note_file_filters(note_file_filter)
+    if len(filters) == 1:
+        file_label = Path(filters[0]).name
         if folder_name and folder_name.strip():
             print(f"\nSync File: {folder_name.strip()} / {file_label}\n")
         else:
             print(f"\nSync File: {file_label}\n")
+    elif len(filters) > 1:
+        if folder_name and folder_name.strip():
+            print(f"\nSync Selected Files ({len(filters)}) in {folder_name.strip()}\n")
+        else:
+            print(f"\nSync Selected Files ({len(filters)})\n")
     elif folder_name and folder_name.strip():
         print(f"\nSync Folder: {folder_name.strip()}\n")
     else:
@@ -6239,6 +7069,13 @@ def sync_now_with_summary(
         print("❌ No Supernote folders configured yet.")
         print("Open Settings and add at least one Supernote folder first.\n")
         return
+
+    if OPEN_REQUIRES_OBSIDIAN_RUNNING and not is_obsidian_running():
+        log("Obsidian is not running. Skipping.")
+        raise SystemExit(
+            "❌ Sync skipped: Obsidian is not running.\n"
+            "Open Obsidian, or disable 'Require Obsidian to be running before syncing' in Settings → Sync."
+        )
 
     selected_notebooks = select_notebooks(folder_name)
     before = _sync_output_snapshot(selected_notebooks)
@@ -6259,6 +7096,12 @@ def sync_now_with_summary(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Supsidian — Supernote to Obsidian sync"
+    )
+
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Show Supsidian CLI version and exit.",
     )
 
     parser.add_argument(
@@ -6288,9 +7131,9 @@ def main() -> None:
 
     parser.add_argument(
         "--file",
-        type=str,
+        action="append",
         default=None,
-        help="Sync only the specified .note file (path, relative path, or filename/stem).",
+        help="Sync only the specified .note/.pdf/.mark file (repeatable; path, relative path, or filename/stem).",
     )
 
     parser.add_argument(
@@ -6361,14 +7204,18 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.version:
+        print(get_cli_version(), flush=True)
+        return
     if args.setup:
         setup()
     elif args.diagnose:
         diagnose()
     elif args.prepare_edit_preview:
-        if not args.file:
+        selected_files = _normalize_note_file_filters(args.file)
+        if not selected_files:
             raise SystemExit("--prepare-edit-preview requires --file <path>.")
-        payload = prepare_edit_preview_payload(args.file, folder_name=args.folder)
+        payload = prepare_edit_preview_payload(selected_files[0], folder_name=args.folder)
         print(f"SUPSIDIAN_EDIT_PREVIEW:{json.dumps(payload)}", flush=True)
     elif args.once or args.folder or args.file:
         sync_now_with_summary(folder_name=args.folder, note_file_filter=args.file)

@@ -1,8 +1,6 @@
 //
 //  ContentView.swift
-//  SupernoteObsidianSync
-//
-//  Created by David Riedo on 19.06.2026.
+//  Supsidian
 //
 
 import SwiftUI

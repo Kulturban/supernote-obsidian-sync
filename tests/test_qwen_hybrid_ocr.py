@@ -116,7 +116,7 @@ def test_qwen3_vl_uses_chat_endpoint_with_think_false_and_strips_think_blocks(
     assert payload["model"] == "qwen3-vl:8b"
     assert payload["think"] is False
     assert payload["stream"] is False
-    assert payload["options"]["num_ctx"] == 8192
+    assert payload["options"]["num_ctx"] == 16384
     assert payload["options"]["num_predict"] == 2048
     assert payload["options"]["repeat_penalty"] == 1.08
     assert payload["messages"][0]["content"] == module.QWEN3_VL_OCR_PROMPT
@@ -554,3 +554,161 @@ def test_visual_fallback_emits_progress_events_per_page(
     assert '"changed_index": 1' in output
     assert '"changed_index": 2' in output
     assert '"changed_count": 2' in output
+
+
+# ------------------------------------------------------------
+# 5. QWEN3.5:9B & GEMMA4:12B MODERN VLM + REPETITION FALLBACK
+# ------------------------------------------------------------
+
+
+def test_qwen35_9b_defaults_use_chat_think_false_and_16384_ctx(
+    load_sync_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = load_sync_module({"ocr_provider": "local_ollama"})
+    assert module.LOCAL_OLLAMA_MODEL == "qwen3.5:9b"
+    assert module.LOCAL_OLLAMA_NUM_CTX == 16384
+    assert module.is_modern_ollama_vlm_model("qwen3.5:9b") is True
+    assert module.is_modern_ollama_vlm_model("gemma4:12b") is True
+    assert module.is_qwen3_vl_thinking_model("qwen3.5:9b") is False
+    assert module.should_run_qwen_visual_fallback("qwen3.5:9b") is True
+
+    pdf_file = tmp_path / "qwen35.pdf"
+    write_test_pdf(pdf_file, ["Notizen mit Pfeilen"])
+
+    captured: list[tuple[str, dict]] = []
+
+    def fake_post(url: str, json: dict, timeout, headers: dict | None = None):
+        captured.append((url, json))
+        return FakeHTTPResponse(
+            200,
+            {
+                "message": {"role": "assistant", "content": "# Notizen\n\n- Pfeile"},
+                "done_reason": "stop",
+            },
+        )
+
+    monkeypatch.setattr(module.requests, "post", fake_post)
+    result = module.ollama_ocr_selected_pdf_pages(pdf_file, [1])
+
+    assert len(captured) == 1
+    url, payload = captured[0]
+    assert url == "http://localhost:11434/api/chat"
+    assert payload["model"] == "qwen3.5:9b"
+    assert payload["think"] is False
+    assert payload["options"]["num_ctx"] == 16384
+    assert payload["messages"][0]["content"] == module.QWEN3_VL_OCR_PROMPT
+    assert result == {1: "# Notizen\n\n- Pfeile"}
+
+
+def test_detect_ocr_repetition_loop_heuristics(load_sync_module) -> None:
+    module = load_sync_module()
+
+    assert module.detect_ocr_repetition_loop("Normal note\n- item 1\n- item 2", "stop") is None
+    assert module.detect_ocr_repetition_loop("Truncated text", "length") is not None
+    assert (
+        module.detect_ocr_repetition_loop(
+            "Header\n- Wiederholung\n- Wiederholung\n- Wiederholung\n- Wiederholung",
+            "stop",
+        )
+        is not None
+    )
+    assert (
+        module.detect_ocr_repetition_loop("Intro " + ("immer wieder das gleiche " * 6), "stop")
+        is not None
+    )
+
+
+def test_repetition_loop_unloads_primary_and_retries_with_gemma4_fallback(
+    load_sync_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = load_sync_module(
+        {
+            "ocr_provider": "local_ollama",
+            "local_ollama_model": "qwen3.5:9b",
+            "local_ollama_fallback_model": "gemma4:12b",
+            "local_ollama_num_ctx": 16384,
+        }
+    )
+    pdf_file = tmp_path / "cursive.pdf"
+    write_test_pdf(pdf_file, ["Dense German cursive"])
+
+    events: list[tuple[str, str, bool | None]] = []
+
+    def fake_post(url: str, json: dict, timeout, headers: dict | None = None):
+        if json.get("keep_alive") == 0:
+            events.append(("unload", json["model"], None))
+            return FakeHTTPResponse(200, {"done": True})
+
+        events.append(("ocr", json["model"], json.get("think")))
+        if json["model"] == "qwen3.5:9b":
+            return FakeHTTPResponse(
+                200,
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "Schleife\nSchleife\nSchleife\nSchleife",
+                    },
+                    "done_reason": "stop",
+                },
+            )
+        assert url == "http://localhost:11434/api/chat"
+        assert json["think"] is False
+        return FakeHTTPResponse(
+            200,
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "# Saubere Transkription\n\nAlles lesbar.",
+                },
+                "done_reason": "stop",
+            },
+        )
+
+    monkeypatch.setattr(module.requests, "post", fake_post)
+    result = module.ollama_ocr_selected_pdf_pages(pdf_file, [1])
+
+    assert result == {1: "# Saubere Transkription\n\nAlles lesbar."}
+    assert events == [
+        ("ocr", "qwen3.5:9b", False),
+        ("unload", "qwen3.5:9b", None),
+        ("ocr", "gemma4:12b", False),
+        ("unload", "gemma4:12b", None),
+    ]
+
+
+def test_missing_fallback_model_keeps_primary_output_without_crashing(
+    load_sync_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = load_sync_module(
+        {
+            "ocr_provider": "local_ollama",
+            "local_ollama_model": "qwen3.5:9b",
+            "local_ollama_fallback_model": "gemma4:12b",
+        }
+    )
+    pdf_file = tmp_path / "fallback_missing.pdf"
+    write_test_pdf(pdf_file, ["Dense page"])
+
+    def fake_post(url: str, json: dict, timeout, headers: dict | None = None):
+        if json.get("keep_alive") == 0:
+            return FakeHTTPResponse(200, {"done": True})
+        if json["model"] == "qwen3.5:9b":
+            return FakeHTTPResponse(
+                200,
+                {
+                    "message": {"role": "assistant", "content": "Partial output"},
+                    "done_reason": "length",
+                },
+            )
+        return FakeHTTPResponse(404, text='{"error": "model gemma4:12b not found"}')
+
+    monkeypatch.setattr(module.requests, "post", fake_post)
+    result = module.ollama_ocr_selected_pdf_pages(pdf_file, [1])
+
+    assert result == {1: "Partial output"}
