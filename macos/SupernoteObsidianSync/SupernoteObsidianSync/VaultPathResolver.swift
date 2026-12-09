@@ -203,6 +203,17 @@ enum VaultPathResolver {
             return nil
         }
 
+        let noteDir = noteURL.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent().path
+        let rootPath = sourceRootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let relativeSubfolder: String?
+        if noteDir == rootPath {
+            relativeSubfolder = ""
+        } else if noteDir.hasPrefix(rootPath + "/") {
+            relativeSubfolder = String(noteDir.dropFirst(rootPath.count + 1))
+        } else {
+            relativeSubfolder = nil
+        }
+
         let notebookVault = findVaultRoot(for: notebookDir, fallbackVaultDir: defaultVaultDir)
         let targetDir: URL
         if let customFolder = customFolder?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -217,6 +228,8 @@ enum VaultPathResolver {
                defaultVaultDir: notebookVault.path
            ) {
             targetDir = resolvedOverride
+        } else if let rel = relativeSubfolder, !rel.isEmpty {
+            targetDir = notebookDir.appendingPathComponent(rel).resolvingSymlinksInPath().standardizedFileURL
         } else {
             targetDir = notebookDir
         }
@@ -235,7 +248,7 @@ enum VaultPathResolver {
             } else {
                 fileStem = noteURL.deletingPathExtension().lastPathComponent
             }
-            if folderName == sourceRootURL.lastPathComponent {
+            if relativeSubfolder != nil || folderName == sourceRootURL.lastPathComponent {
                 rawName = fileStem
             } else {
                 rawName = "\(folderName) - \(fileStem)"

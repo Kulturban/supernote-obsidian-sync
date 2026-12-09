@@ -11,6 +11,7 @@ enum DS {
         static let md: CGFloat = 16
         static let lg: CGFloat = 20
         static let xl: CGFloat = 24
+        static let section: CGFloat = 26
     }
 
     enum Radius {
@@ -18,6 +19,29 @@ enum DS {
         static let md: CGFloat = 8
         static let lg: CGFloat = 10
         static let xl: CGFloat = 12
+    }
+
+    enum Surface {
+        static func settingsCanvas(_ colorScheme: ColorScheme) -> Color {
+            if colorScheme == .dark {
+                return Color(nsColor: .windowBackgroundColor)
+            }
+            return Color(red: 0.956, green: 0.961, blue: 0.969)
+        }
+
+        static func cardBackground(_ colorScheme: ColorScheme) -> Color {
+            if colorScheme == .dark {
+                return Color.white.opacity(0.055)
+            }
+            return Color(nsColor: .controlBackgroundColor)
+        }
+
+        static func cardBorder(_ colorScheme: ColorScheme) -> Color {
+            if colorScheme == .dark {
+                return Color.white.opacity(0.12)
+            }
+            return Color.primary.opacity(0.10)
+        }
     }
 
     static let hairline: CGFloat = 0.5
@@ -50,7 +74,7 @@ struct SettingsHairline: View {
 
     var body: some View {
         Rectangle()
-            .fill(Color(nsColor: .separatorColor).opacity(0.65))
+            .fill(Color(nsColor: .separatorColor).opacity(0.42))
             .frame(height: DS.hairline)
             .padding(.leading, leadingInset)
     }
@@ -58,43 +82,73 @@ struct SettingsHairline: View {
 
 // MARK: - Inset Grouped Settings Containers
 
-struct SettingsGroup<Content: View>: View {
+struct SettingsGroup<Content: View, HeaderTrailing: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let title: String?
+    let icon: String?
     let footer: String?
+    @ViewBuilder let headerTrailing: HeaderTrailing
     @ViewBuilder let content: Content
 
     init(
         _ title: String? = nil,
+        icon: String? = nil,
         footer: String? = nil,
+        @ViewBuilder headerTrailing: () -> HeaderTrailing,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
+        self.icon = icon
         self.footer = footer
+        self.headerTrailing = headerTrailing()
         self.content = content()
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Spacing.xs) {
-            if let title, !title.isEmpty {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, DS.Spacing.xxs)
+            if (title != nil && !(title?.isEmpty ?? true)) || HeaderTrailing.self != EmptyView.self {
+                HStack(alignment: .center, spacing: 6) {
+                    if let title, !title.isEmpty {
+                        HStack(spacing: 6) {
+                            if let icon, !icon.isEmpty {
+                                Image(systemName: icon)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Text(title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+
+                    Spacer(minLength: DS.Spacing.sm)
+
+                    headerTrailing
+                }
+                .padding(.horizontal, DS.Spacing.xxs)
             }
 
             VStack(alignment: .leading, spacing: 0) {
                 content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.62))
+                    .fill(DS.Surface.cardBackground(colorScheme))
+                    .shadow(
+                        color: colorScheme == .dark ? .clear : Color.black.opacity(0.04),
+                        radius: 2,
+                        x: 0,
+                        y: 1
+                    )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: DS.hairline)
+                    .strokeBorder(DS.Surface.cardBorder(colorScheme), lineWidth: 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous))
 
             if let footer, !footer.isEmpty {
                 Text(footer)
@@ -104,6 +158,21 @@ struct SettingsGroup<Content: View>: View {
                     .padding(.horizontal, DS.Spacing.xxs)
             }
         }
+    }
+}
+
+extension SettingsGroup where HeaderTrailing == EmptyView {
+    init(
+        _ title: String? = nil,
+        icon: String? = nil,
+        footer: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.icon = icon
+        self.footer = footer
+        self.headerTrailing = EmptyView()
+        self.content = content()
     }
 }
 
@@ -147,6 +216,66 @@ struct SettingsGroupRow<Trailing: View>: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(minHeight: 38)
+    }
+}
+
+struct SettingsDisclosureSection<Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    let showContentHairline: Bool
+    @ViewBuilder let content: () -> Content
+    @State private var isHovered = false
+
+    init(
+        _ title: String,
+        isExpanded: Binding<Bool>,
+        showContentHairline: Bool = true,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self._isExpanded = isExpanded
+        self.showContentHairline = showContentHairline
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, alignment: .center)
+
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(isHovered ? Color.primary.opacity(0.03) : Color.clear)
+            .onHover { isHovered = $0 }
+
+            if isExpanded {
+                if showContentHairline {
+                    SettingsHairline(leadingInset: 14)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    content()
+                }
+            }
+        }
     }
 }
 
@@ -407,7 +536,7 @@ struct PathChipRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .layoutPriority(1)
+            .frame(minWidth: 140, maxWidth: 220, alignment: .leading)
 
             Spacer(minLength: DS.Spacing.xs)
 
@@ -425,7 +554,7 @@ struct PathChipRow: View {
                 }
                 .padding(.horizontal, DS.Spacing.xs)
                 .padding(.vertical, 5)
-                .frame(maxWidth: 260, alignment: .leading)
+                .frame(minWidth: 140, maxWidth: 260, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
                         .fill(Color(nsColor: .textBackgroundColor).opacity(0.85))
@@ -443,14 +572,20 @@ struct PathChipRow: View {
                         Image(systemName: "arrow.up.forward.square")
                             .font(.system(size: 13))
                     }
+                    .frame(width: 20, height: 20)
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .layoutPriority(2)
                     .help("Reveal in Finder")
                 }
 
                 Button(chooseTitle, action: onChoose)
                     .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
             }
+            .layoutPriority(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

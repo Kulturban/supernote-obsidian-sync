@@ -42,10 +42,10 @@ def test_custom_ocr_instructions_apply_to_all_providers_and_fingerprints(
         {
             "custom_ocr_instructions": [
                 {
-                    "id": "task-conversion",
-                    "name": "Task Conversion",
+                    "id": "example-light-cleanup",
+                    "name": "Light Cleanup",
                     "enabled": True,
-                    "instruction": "Convert # lines to tasks.",
+                    "instruction": "Fix only obvious spelling errors.",
                 },
                 {
                     "id": "math-rules",
@@ -64,7 +64,7 @@ def test_custom_ocr_instructions_apply_to_all_providers_and_fingerprints(
     )
 
     composed = module.compose_custom_ocr_instruction()
-    assert "- Task Conversion: Convert # lines to tasks." in composed
+    assert "- Light Cleanup: Fix only obvious spelling errors." in composed
     assert "- Math Rules: Use LaTeX for integrals." in composed
     assert "NEVER INCLUDE THIS" not in composed
 
@@ -73,8 +73,8 @@ def test_custom_ocr_instructions_apply_to_all_providers_and_fingerprints(
     assert "Use LaTeX for integrals." in module.resolve_local_ollama_prompt("qwen3-vl:8b-instruct")
     assert "Use LaTeX for integrals." in module.resolve_local_ollama_prompt("richardyoung/olmocr2:7b-q8")
 
-    # Changing non-task custom instructions invalidates VLM/local fingerprints,
-    # while Mistral (/v1/ocr) only depends on Task Conversion post-processing.
+    # Changing custom instructions invalidates VLM/local fingerprints,
+    # while Mistral (/v1/ocr) stays invariant because it ignores custom prompts.
     fp_mistral_before = module.ocr_settings_fingerprint("mistral")
     fp_gemini_before = module.ocr_settings_fingerprint("gemini")
     fp_ollama_before = module.ocr_settings_fingerprint("local_ollama")
@@ -87,40 +87,37 @@ def test_custom_ocr_instructions_apply_to_all_providers_and_fingerprints(
     assert module.ocr_settings_fingerprint("local_ollama") != fp_ollama_before
     assert module.ocr_settings_fingerprint("hybrid_marker_olmocr") != fp_hybrid_before
 
-    module.CUSTOM_OCR_INSTRUCTIONS[0]["enabled"] = False
-    assert module.ocr_settings_fingerprint("mistral") != fp_mistral_before
 
-
-def test_disabling_task_conversion_tab_disables_hash_task_conversion(
+def test_unmodified_legacy_task_conversion_prompt_is_ignored_while_custom_prompts_kept(
     load_sync_module,
 ) -> None:
-    module_enabled = load_sync_module(
+    module = load_sync_module(
         {
             "custom_ocr_instructions": [
                 {
                     "id": "task-conversion",
                     "name": "Task Conversion",
                     "enabled": True,
-                    "instruction": "Convert # lines to tasks.",
-                }
-            ]
-        }
-    )
-    assert module_enabled.convert_hash_lines_to_tasks("# Buy milk") == "- [ ] #task Buy milk"
-
-    module_disabled = load_sync_module(
-        {
-            "custom_ocr_instructions": [
+                    "instruction": (
+                        "If a handwritten line starts with '#', convert it into an Obsidian "
+                        "task checkbox line: '- [ ] #task <text>' (preserving the original task text)."
+                    ),
+                },
                 {
-                    "id": "task-conversion",
-                    "name": "Task Conversion",
-                    "enabled": False,
-                    "instruction": "Convert # lines to tasks.",
-                }
+                    "id": "user-custom",
+                    "name": "Lab Formatting",
+                    "enabled": True,
+                    "instruction": "Preserve chemical equations exactly.",
+                },
             ]
         }
     )
-    assert module_disabled.convert_hash_lines_to_tasks("# Buy milk") == "# Buy milk"
+
+    assert len(module.CUSTOM_OCR_INSTRUCTIONS) == 1
+    assert module.CUSTOM_OCR_INSTRUCTIONS[0]["name"] == "Lab Formatting"
+    composed = module.compose_custom_ocr_instruction()
+    assert "Preserve chemical equations exactly." in composed
+    assert "#task" not in composed
 
 
 def test_scan_once_with_file_filter_syncs_only_selected_note(
@@ -1675,6 +1672,128 @@ def test_notebook_absolute_external_vault_and_relative_backward_compat(
     diag_out = capsys.readouterr().out
     assert "optional (all folders use absolute paths)" in diag_out
     assert "✅ Default Obsidian vault is configured" in diag_out
+
+
+def test_local_save_and_sync_skips_stability_sleep_and_resyncs_on_edit_regions_change(
+    load_sync_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import time
+
+    src_dir = tmp_path / "Supernote" / "Note"
+    src_dir.mkdir(parents=True)
+    vault_dir = tmp_path / "Vault"
+    (vault_dir / "Notes").mkdir(parents=True)
+    (vault_dir / "Attachments").mkdir(parents=True)
+
+    note_file = src_dir / "LocalInstant.note"
+    note_file.write_bytes(b"note-bytes-v1")
+
+    module = load_sync_module(
+        {
+            "vault_dir": str(vault_dir),
+            "ocr_provider": "local_ollama",
+            "local_ollama_model": "qwen3.5:9b",
+            "local_ollama_unload_after_note": False,
+            "open_requires_obsidian_running": False,
+            "file_stability_wait_seconds": 15,
+            "notebooks": [
+                {
+                    "name": "Note",
+                    "source_dir": str(src_dir),
+                    "obsidian_note_folder": "Notes",
+                    "attachment_folder": "Attachments/Note",
+                    "state_file": "state.json",
+                }
+            ],
+        }
+    )
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(module.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    # 1. Freshly written file (< wait_seconds old) still performs stability wait
+    assert module.is_file_stable(note_file, 15) is True
+    assert sleep_calls == [15]
+
+    # 2. Already-settled file on disk (>= wait_seconds old) skips time.sleep completely
+    sleep_calls.clear()
+    settled_ts = time.time() - 60
+    os.utime(note_file, (settled_ts, settled_ts))
+    assert module.is_file_stable(note_file, 15) is True
+    assert sleep_calls == []
+
+    monkeypatch.setattr(
+        module,
+        "convert_note_to_pdf",
+        lambda _note, pdf_path: _write_fake_pdf_with_text(pdf_path, "Project Alpha\nBody line"),
+    )
+    monkeypatch.setattr(module, "extract_note_native_headings", lambda _note: {})
+
+    ocr_calls = 0
+
+    def fake_ollama(pdf_file, changed_pages, **_kwargs):
+        nonlocal ocr_calls
+        ocr_calls += 1
+        headings = _kwargs.get("native_headings_by_page") or {}
+        if headings.get(1) or any(
+            r.get("kind") == "heading"
+            for r in ((_kwargs.get("edit_regions_by_page") or {}).get(1) or [])
+        ):
+            return {p: "## Project Alpha\n\nBody line" for p in changed_pages}
+        return {p: "Project Alpha\n\nBody line" for p in changed_pages}
+
+    monkeypatch.setattr(module, "ollama_ocr_selected_pdf_pages", fake_ollama)
+
+    # First sync creates Markdown and page cache
+    module.scan_once()
+    assert ocr_calls == 1
+    assert sleep_calls == []
+    md_file = vault_dir / "Notes" / "LocalInstant.md"
+    assert md_file.exists()
+    assert "Project Alpha" in md_file.read_text(encoding="utf-8")
+
+    # Simulate Sync Edit Studio adding a Heading region + Save & Sync (--file --no-stability-wait)
+    # without modifying the .note file itself on disk.
+    fresh_ts = time.time()
+    os.utime(note_file, (fresh_ts, fresh_ts))
+    note_hashes = module.render_pdf_page_hashes(vault_dir / "Attachments/Note/LocalInstant/LocalInstant.pdf")
+    module.save_edit_regions(
+        note_file,
+        {
+            "schema_version": 1,
+            "custom_note_name": "",
+            "custom_obsidian_folder": "",
+            "pages": [
+                {
+                    "page_number": 1,
+                    "page_hash": note_hashes[0],
+                    "regions": [
+                        {
+                            "id": "heading-1",
+                            "kind": "heading",
+                            "box_2d": [50, 80, 140, 500],
+                            "heading_level": 2,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    capsys.readouterr()
+    module.sync_now_with_summary(
+        note_file_filter=[str(note_file)],
+        skip_stability_wait=True,
+    )
+    out = capsys.readouterr().out
+    assert sleep_calls == [], "Save & Sync with --no-stability-wait must never sleep"
+    assert ocr_calls == 2, "Adding an Edit Studio region must invalidate page cache and re-OCR immediately"
+    assert "## Project Alpha" in md_file.read_text(encoding="utf-8")
+    assert "✅ Changes found and synced." in out
 
 
 

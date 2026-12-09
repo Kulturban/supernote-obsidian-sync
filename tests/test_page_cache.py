@@ -913,7 +913,8 @@ def test_process_note_preserves_existing_md_pages_and_only_ocrs_changed_page(
     updated_md = md_file.read_text(encoding="utf-8")
     assert "title: Custom Frontmatter" in updated_md
     assert "Original page 1 with manual user note" in updated_md
-    assert "- [ ] #task Updated task on page 2" in updated_md
+    assert "**Page 2**\n\n# Updated task on page 2" in updated_md
+    assert "- [ ] #task" not in updated_md
 
 
 def test_process_note_bootstraps_from_existing_md_when_new_page_appended_without_cache(

@@ -3,13 +3,11 @@ import AppKit
 
 struct SettingsShellView: View {
     @ObservedObject var model: SettingsViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showSetupPopover = false
 
     private var visibleSections: [SettingsSection] {
-        if model.setupReady {
-            return SettingsSection.allCases.filter { $0 != .setup }
-        }
-        return SettingsSection.allCases
+        SettingsSection.allCases.filter { $0 != .setup }
     }
 
     var body: some View {
@@ -196,7 +194,13 @@ struct SettingsShellView: View {
             SettingsHairline()
 
             HStack {
-                Button("Run Diagnostics") {
+                Button("Run Setup Assistant…") {
+                    showSetupPopover = false
+                    OnboardingWizardWindowController.shared.show()
+                }
+                .controlSize(.small)
+
+                Button("Diagnostics") {
                     showSetupPopover = false
                     if model.savedSettingsExist {
                         CommandRunner.shared.runAndShow(["--diagnose"], title: "Diagnostics")
@@ -228,7 +232,7 @@ struct SettingsShellView: View {
                 SettingsHairline()
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: DS.Spacing.lg) {
+                    VStack(alignment: .leading, spacing: DS.Spacing.section) {
                         activeTabContent
                     }
                     .frame(maxWidth: 680, alignment: .leading)
@@ -238,7 +242,7 @@ struct SettingsShellView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(DS.Surface.settingsCanvas(colorScheme))
 
             if model.hasUnsavedChanges {
                 floatingUnsavedBar
@@ -271,14 +275,14 @@ struct SettingsShellView: View {
         .padding(.horizontal, DS.Spacing.xl)
         .padding(.top, 14)
         .padding(.bottom, 12)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DS.Surface.settingsCanvas(colorScheme))
     }
 
     @ViewBuilder
     private var activeTabContent: some View {
         switch model.selectedSection {
         case .setup:
-            SettingsSetupView(model: model)
+            SettingsGeneralTabView(model: model)
         case .obsidianSettings:
             SettingsGeneralTabView(model: model)
         case .folders:

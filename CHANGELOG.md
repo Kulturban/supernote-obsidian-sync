@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.16.0
+
+### Menu Bar Tree View & Subfolder Mirroring
+- **Hierarchical Folder Tree:** Configured Supernote folders now display nested subfolders recursively (sorted alphabetically: subfolders before direct files, with compact indentation and clean filenames). Subfolders default to collapsed within the session while persisting expansion state across popover re-opens.
+- **Recursive Tri-State Selection:** Select or clear entire configured folders, individual subfolders, or arbitrary single notes across any depth; sync individual subfolders directly on hover or batch them together via **Sync Selected**.
+- **True Obsidian Subfolder Mirroring & Overlap Guard:** Files inside subfolders mirror their relative directory structure into Obsidian (`<ObsidianNoteDir>/<Subfolder>/<Note>.md`) with collision-free subfolder-scoped `.pdf` and `extracted_visuals` attachment embeds. Parent folders automatically exclude child subfolders that already have their own dedicated folder mapping (order-independent across `config.json`).
+
+### Deterministic Heading & Tag Pipeline
+- **Zero VLM Heading Guessing:** Removed heuristic heading guessing across all VLM prompts so unprefixed larger/underlined/boxed handwriting stays regular text or **bold** instead of polluting the Obsidian Outline.
+- **Explicit Shorthand (`#1`–`#4`), Obsidian `#tag` Protection & 1:1 Mapping:**
+  - `#word` and spaced `# word` lines from VLM handwriting spacing errors deterministically normalize to Obsidian `#word` tags (while `#2026` stays untouched).
+  - Explicit `#1 `–`#4 ` shorthand prefixes and `##`–`####` map deterministically to Markdown H1–H4 headings (`# `–`#### `).
+  - Native Supernote Title boxes (`TITLE_*` levels 1–4 via `supernotelib`, preserving landscape orientation and non-title per-page cache hashes) and Sync Edit Studio `Heading (H1–H4)` regions map 1:1 to H1–H4, whitened against gray box backgrounds and enforced deterministically without duplication.
+  - Notes with `H1` headings automatically format page separators as `**Page N**` so top-level sections remain root entries in the Obsidian Outline.
+
+### Sync Edit Mode Studio & Instant Local Sync
+- **New `Heading (H1–H4)` Tool:** Floating tool capsule now includes **Heading** (`H1 | H2 | H3 | H4`) alongside **Image** and **Ignore**, saved cleanly in `edit_regions.json` with cache invalidation per heading/region edit.
+- **Background Auto-Save, `Save & Close` & Race-Free `Cancel`:** Edits, note names, and destination overrides auto-save with a `Saved ✓` status indicator; `Cancel` cancels pending timers cleanly before restoring the session snapshot.
+- **Instant Local `Save & Sync` (No 15s Partner Wait):** Separated cloud pulls (**Refresh** / **Sync All**) from local syncs (**Save & Sync** in Edit Studio, **Sync Selected**, single-file, subfolder, and folder syncs), added `--no-stability-wait`, and short-circuited `is_file_stable()` for files already settled on disk.
+- **Accurate Visual Flow Anchoring:** Masked `image` boxes draw a crisp `[[VISUAL_N]]` visual anchor for VLMs, and the fallback Y-placement ignores light template grids / `ignore` zones while splitting single-newline runs and bullet/checkbox blocks accurately.
+
+### OCR Formatting & Example Prompts
+- **Code-Fence & List Normalization:** Automatically strips outer ```` ```markdown ```` code fences wrapping full pages while keeping internal fenced snippets intact; normalizes Unicode dashes (`–`, `—`, `−`, `•`) to ASCII `- `, removes stray empty bullet/dash lines, upgrades numbered checkboxes (`3) - [x] Yes` → `- [x] Yes`), converts consecutive open-circle list items (`o ` / `○ `) into `- `, and tightens checkbox mark inspection.
+- **Provider Clarity & 3 Inactive Example Prompts:** Renamed local providers to **Local Ollama (Manual Layout)** and **Local Ollama + Marker (Auto Layout · Experimental)**, removed legacy `# → #task` conversion, and shipped 3 inactive-by-default example prompts (**Meeting & Action Items**, **Study & Lecture Notes**, **Light Cleanup**).
+
+### macOS UX, Setup Assistant & Fixes
+- **Dynamic Dock Presence & Window Management:** Added `AppWindowLifecycleManager` so opening Sync Edit Studio, Settings, Setup Assistant, or Sync Output promotes Supsidian to `.regular` in the Dock with working `⌘M` minimize, Dock reopen, `⌘W` close, and preserved `Edit` menu Cut/Copy/Paste shortcuts, returning to `.accessory` only when the last regular window closes.
+- **Guided Setup Assistant & Settings Polish:** Replaced the static setup checklist with a multi-step onboarding wizard (`OnboardingWizardView`), elevated Settings card contrast (`SettingsGroup`), streamlined the **General → Converter** section, fixed popover header clipping (`ViewThatFits` removal + fixed height), fixed `Choose…` button truncation in **Folders**, and eliminated the `CustomOCRInstructionsSectionView` delete crash via ID-safe bindings.
+
 ## v0.15.0
 
 ### macOS App Redesign

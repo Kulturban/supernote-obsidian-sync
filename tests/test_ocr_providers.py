@@ -690,7 +690,7 @@ def test_visual_fallback_is_silent_and_filters_generated_descriptions(load_sync_
     assert "More note text" in pages[0]
 
 
-def test_task_conversion_does_not_convert_generated_visual_or_markdown_lines(load_sync_module) -> None:
+def test_visual_artifact_cleanup_preserves_headings_and_hash_lines(load_sync_module) -> None:
     module = load_sync_module()
     text = "\n".join(
         [
@@ -699,20 +699,20 @@ def test_task_conversion_does_not_convert_generated_visual_or_markdown_lines(loa
             "### Some heading",
             "![[Attachments/Test/extracted_visuals/page-001-visual-001.jpeg]]",
             "This image shows a diagram.",
-            "# Buy milk",
-            "#call mum",
+            "# Heading Title",
+            "Note with #tag",
         ]
     )
 
-    converted = module.convert_hash_lines_to_tasks(text)
+    cleaned = module.clean_generated_visual_artifacts(text)
 
-    assert "Extracted visuals" not in converted
-    assert "### Some heading" in converted
-    assert "- [ ] #task ### Some heading" not in converted
-    assert "![[Attachments/Test/extracted_visuals/page-001-visual-001.jpeg]]" in converted
-    assert "This image shows" not in converted
-    assert "- [ ] #task Buy milk" in converted
-    assert "- [ ] #task call mum" in converted
+    assert "Extracted visuals" not in cleaned
+    assert "### Some heading" in cleaned
+    assert "![[Attachments/Test/extracted_visuals/page-001-visual-001.jpeg]]" in cleaned
+    assert "This image shows" not in cleaned
+    assert "# Heading Title" in cleaned
+    assert "Note with #tag" in cleaned
+    assert "- [ ] #task" not in cleaned
 
 
 def test_forgiving_html_table_conversion_pads_irregular_rows(load_sync_module) -> None:

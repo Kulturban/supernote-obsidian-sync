@@ -132,7 +132,7 @@ final class AppUpdateManager: ObservableObject {
 
     var installedAppVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.15.0"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.16.0"
     }
 
     var installedAppSemanticVersion: SemanticVersion? {

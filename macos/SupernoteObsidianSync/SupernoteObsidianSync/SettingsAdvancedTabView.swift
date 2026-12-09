@@ -4,9 +4,10 @@ struct SettingsAdvancedTabView: View {
     @ObservedObject var model: SettingsViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Spacing.lg) {
+        VStack(alignment: .leading, spacing: DS.Spacing.section) {
             SettingsGroup(
                 "Sync Safety",
+                icon: "shield.lefthalf.filled",
                 footer: "Syncing runs manually when triggered from the menu bar."
             ) {
                 SettingsGroupRow(
@@ -51,11 +52,12 @@ struct SettingsAdvancedTabView: View {
 
             SettingsGroup(
                 "Supernote Partner Automation",
-                footer: "Opens Supernote Partner automatically before running a sync so cloud notes download first."
+                icon: "arrow.triangle.2.circlepath",
+                footer: "Used only when pulling new cloud changes via Refresh or Sync All. Local syncs (Save & Sync in Edit Studio, Sync Selected, and single-file syncs) always run immediately without waiting for Supernote Partner."
             ) {
                 SettingsGroupRow(
-                    "Open Supernote Partner Before Sync",
-                    subtitle: "Launch Supernote Partner and wait briefly before processing"
+                    "Open Supernote Partner Before Sync All",
+                    subtitle: "Launch Supernote Partner to fetch cloud updates before Sync All (Refresh always checks Supernote Partner)"
                 ) {
                     Toggle(
                         "",
@@ -85,7 +87,10 @@ struct SettingsAdvancedTabView: View {
 
                     SettingsHairline(leadingInset: 14)
 
-                    SettingsGroupRow("Sync Delay") {
+                    SettingsGroupRow(
+                        "Cloud Pull Delay",
+                        subtitle: "Wait time for Refresh and Sync All to finish downloading cloud notes"
+                    ) {
                         HStack(spacing: DS.Spacing.xs) {
                             AutoCommitTextField(
                                 placeholder: "15",

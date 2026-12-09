@@ -290,11 +290,21 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func showAndCheck() {
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowLifecycleManager.shared.present(window)
         Task {
             await AppUpdateManager.shared.checkForUpdates()
         }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidMiniaturize(window)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidDeminiaturize(window)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowWillClose(window)
     }
 }

@@ -213,6 +213,53 @@ private func runVaultPathResolverTests() {
         "Override pointing to VaultA for a VaultB notebook is rejected and falls back to VaultB notebook folder"
     )
 
+    // 8. Subfolder mirroring inside sourceDir (clean filename + mirrored subfolder structure)
+    let subfolderNote = sourceDir
+        .appendingPathComponent("Dietlimoos", isDirectory: true)
+        .appendingPathComponent("PICTS.note")
+    let mirroredSubfolderMD = VaultPathResolver.resolveMarkdownURL(
+        noteURL: subfolderNote,
+        sourceRootURL: sourceDir,
+        notebookFolder: "Supernote",
+        customNoteName: nil,
+        customFolder: nil,
+        defaultVaultDir: canonicalVaultA.path
+    )
+    expect(
+        mirroredSubfolderMD == canonicalVaultA.appendingPathComponent("Supernote/Dietlimoos/PICTS.md"),
+        "Subfolder note mirrors relative folder path with clean filename"
+    )
+
+    let nestedNote = sourceDir
+        .appendingPathComponent("2025", isDirectory: true)
+        .appendingPathComponent("Mathe", isDirectory: true)
+        .appendingPathComponent("Test.note")
+    let mirroredNestedMD = VaultPathResolver.resolveMarkdownURL(
+        noteURL: nestedNote,
+        sourceRootURL: sourceDir,
+        notebookFolder: "Supernote",
+        customNoteName: nil,
+        customFolder: nil,
+        defaultVaultDir: canonicalVaultA.path
+    )
+    expect(
+        mirroredNestedMD == canonicalVaultA.appendingPathComponent("Supernote/2025/Mathe/Test.md"),
+        "Multi-level subfolder note mirrors full relative subpath"
+    )
+
+    let overriddenSubfolderMD = VaultPathResolver.resolveMarkdownURL(
+        noteURL: subfolderNote,
+        sourceRootURL: sourceDir,
+        notebookFolder: "Supernote",
+        customNoteName: nil,
+        customFolder: "Archive/2026",
+        defaultVaultDir: canonicalVaultA.path
+    )
+    expect(
+        overriddenSubfolderMD == canonicalVaultA.appendingPathComponent("Archive/2026/PICTS.md"),
+        "Explicit customFolder overrides subfolder mirroring while keeping clean filename"
+    )
+
     print("All VaultPathResolver tests passed!")
 }
 

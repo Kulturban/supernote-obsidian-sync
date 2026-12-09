@@ -4,13 +4,14 @@ struct SettingsOCRTabView: View {
     @ObservedObject var model: SettingsViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Spacing.lg) {
+        VStack(alignment: .leading, spacing: DS.Spacing.section) {
             OCRProviderConfigurationView(model: model)
 
             CustomOCRInstructionsSectionView(model: model)
 
             SettingsGroup(
                 "Annotated PDFs",
+                icon: "doc.richtext",
                 footer: "Applies when a PDF has a companion .pdf.mark file from Supernote."
             ) {
                 SettingsGroupRow("Pages to Include") {
@@ -29,7 +30,8 @@ struct SettingsOCRTabView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 240)
+                    .pickerStyle(.menu)
+                    .frame(width: 210, alignment: .trailing)
                 }
 
                 SettingsHairline(leadingInset: 14)
@@ -50,7 +52,8 @@ struct SettingsOCRTabView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 240)
+                    .pickerStyle(.menu)
+                    .frame(width: 210, alignment: .trailing)
                 }
             }
         }
@@ -68,8 +71,8 @@ struct OCRProviderConfigurationView: View {
     }
 
     var body: some View {
-        SettingsGroup("OCR Provider") {
-            SettingsGroupRow("Provider") {
+        SettingsGroup("OCR Provider", icon: "text.viewfinder") {
+            SettingsGroupRow("Provider", subtitle: provider.providerDescription) {
                 Picker(
                     "",
                     selection: Binding(
@@ -85,7 +88,7 @@ struct OCRProviderConfigurationView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 290)
+                .frame(width: 320)
             }
 
             VStack(alignment: .leading, spacing: DS.Spacing.xs) {
@@ -498,11 +501,8 @@ struct OCRProviderConfigurationView: View {
 
         SettingsHairline(leadingInset: 14)
 
-        DisclosureGroup(isExpanded: $showAdvancedModelSettings) {
-            VStack(spacing: 0) {
-                SettingsHairline(leadingInset: 14)
-
-                SettingsGroupRow("Ollama URL") {
+        SettingsDisclosureSection("Advanced Model Settings", isExpanded: $showAdvancedModelSettings) {
+            SettingsGroupRow("Ollama URL") {
                     AutoCommitTextField(
                         placeholder: "http://localhost:11434/api/generate",
                         text: $model.localOllamaURL,
@@ -582,48 +582,37 @@ struct OCRProviderConfigurationView: View {
 
                     SettingsHairline(leadingInset: 14)
 
-                    DisclosureGroup(isExpanded: $showMarkerGuide) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Install Marker manually in a dedicated Python 3.12 virtual environment:")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                SettingsDisclosureSection(
+                    "Marker Installation Guide",
+                    isExpanded: $showMarkerGuide,
+                    showContentHairline: false
+                ) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Install Marker manually in a dedicated Python 3.12 virtual environment:")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
 
-                            Text("""
-                            cd ~/supernote-obsidian-sync
-                            /opt/homebrew/bin/python3.12 -m venv .venv-marker-ocr
-                            source .venv-marker-ocr/bin/activate
-                            python -m pip install --upgrade pip && python -m pip install marker-pdf
-                            """)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor).opacity(0.75))
-                            )
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 10)
-                    } label: {
-                        Text("Marker Installation Guide")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                        Text("""
+                        cd ~/supernote-obsidian-sync
+                        /opt/homebrew/bin/python3.12 -m venv .venv-marker-ocr
+                        source .venv-marker-ocr/bin/activate
+                        python -m pip install --upgrade pip && python -m pip install marker-pdf
+                        """)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
+                                .fill(Color(nsColor: .textBackgroundColor).opacity(0.75))
+                        )
                     }
-                    .padding(.trailing, 14)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
                 }
             }
-        } label: {
-            Text("Advanced Model Settings")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
         }
-        .padding(.trailing, 14)
     }
 
     private func ollamaPresetButton(id: String, label: String) -> some View {
@@ -667,14 +656,9 @@ struct CustomOCRInstructionsSectionView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Spacing.xs) {
-            Text("Custom OCR Instructions")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, DS.Spacing.xxs)
-
+        Group {
             if provider == .none {
-                SettingsGroup {
+                SettingsGroup("Custom OCR Instructions", icon: "text.bubble") {
                     SettingsGroupRow(
                         "Not Used in PDF Embed Mode",
                         subtitle: "OCR is disabled. Switch to Local Ollama or a Cloud VLM provider to apply custom prompt instructions."
@@ -688,116 +672,163 @@ struct CustomOCRInstructionsSectionView: View {
                 }
             } else if provider == .mistral {
                 SettingsGroup(
-                    nil,
-                    footer: "Mistral OCR (/v1/ocr) does not accept free-form prompt rules for page Markdown. Local # Task Conversion still runs after OCR."
+                    "Custom OCR Instructions",
+                    icon: "text.bubble",
+                    footer: "Mistral OCR (/v1/ocr) does not accept free-form custom prompt rules for page Markdown."
                 ) {
-                    VStack(alignment: .leading, spacing: DS.Spacing.xs) {
-                        SettingsInlineBanner(
-                            message: "Free-form Custom OCR Instruction tabs are hidden because Mistral /v1/ocr ignores transcription prompts.",
-                            tone: .info
-                        )
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 12)
-                    .padding(.bottom, 10)
-
-                    SettingsHairline(leadingInset: 14)
-
-                    SettingsGroupRow(
-                        "Hash Task Conversion",
-                        subtitle: "Convert handwritten '# task' lines into Obsidian '- [ ] #task' checkboxes"
-                    ) {
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { model.isHashTaskConversionEnabled },
-                                set: { model.isHashTaskConversionEnabled = $0 }
-                            )
-                        )
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                    }
+                    SettingsInlineBanner(
+                        message: "Custom OCR Instruction tabs are hidden because Mistral /v1/ocr does not accept transcription prompts.",
+                        tone: .info
+                    )
+                    .padding(14)
                 }
             } else {
-                instructionTabBar
-
                 SettingsGroup(
-                    nil,
-                    footer: "Checked instruction tabs are appended to every OCR prompt for Local Ollama and Cloud VLM providers."
+                    "Custom OCR Instructions",
+                    icon: "text.bubble",
+                    footer: "Checked instruction tabs are appended to every OCR prompt for Local Ollama and Cloud VLM providers.",
+                    headerTrailing: {
+                        instructionHeaderActions
+                    }
                 ) {
-                    if let activeItem = model.selectedCustomOCRInstruction,
-                       let index = model.customOCRInstructions.firstIndex(where: { $0.id == activeItem.id }) {
-                        SettingsGroupRow(
-                            "Active in OCR Runs",
-                            subtitle: model.customOCRInstructions[index].enabled
-                                ? "Included in OCR prompts for this provider"
-                                : "Paused — kept saved for editing, excluded from OCR"
-                        ) {
-                            HStack(spacing: DS.Spacing.xs) {
-                                Toggle(
-                                    "",
-                                    isOn: Binding(
-                                        get: { model.customOCRInstructions[index].enabled },
-                                        set: {
-                                            model.customOCRInstructions[index].enabled = $0
-                                            model.commitAutoSave()
-                                        }
+                    if !model.customOCRInstructions.isEmpty {
+                        instructionTabBar
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.primary.opacity(0.025))
+
+                        SettingsHairline()
+                    }
+
+                    if let activeItem = model.selectedCustomOCRInstruction {
+                        let activeID = activeItem.id
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            SettingsGroupRow(
+                                "Active in OCR Runs",
+                                subtitle: activeItem.enabled
+                                    ? "Included in OCR prompts for this provider"
+                                    : "Paused — kept saved for editing, excluded from OCR"
+                            ) {
+                                HStack(spacing: DS.Spacing.xs) {
+                                    Toggle(
+                                        "",
+                                        isOn: Binding(
+                                            get: {
+                                                SafeCollectionHelper.value(
+                                                    for: activeID,
+                                                    in: model.customOCRInstructions,
+                                                    keyPath: \.enabled,
+                                                    default: false
+                                                )
+                                            },
+                                            set: { newValue in
+                                                if SafeCollectionHelper.setValue(
+                                                    newValue,
+                                                    for: activeID,
+                                                    in: &model.customOCRInstructions,
+                                                    keyPath: \.enabled
+                                                ) {
+                                                    model.commitAutoSave()
+                                                }
+                                            }
+                                        )
                                     )
-                                )
-                                .toggleStyle(.switch)
-                                .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .labelsHidden()
 
-                                Button("Export…") {
-                                    model.exportCustomOCRInstruction(model.customOCRInstructions[index])
-                                }
-                                .controlSize(.small)
+                                    Button("Export…") {
+                                        if let current = model.customOCRInstructions.first(where: { $0.id == activeID }) {
+                                            model.exportCustomOCRInstruction(current)
+                                        }
+                                    }
+                                    .controlSize(.small)
 
-                                Button(role: .destructive) {
-                                    model.removeCustomOCRInstruction(model.customOCRInstructions[index])
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 12))
+                                    Button(role: .destructive) {
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                        if let current = model.customOCRInstructions.first(where: { $0.id == activeID }) {
+                                            model.removeCustomOCRInstruction(current)
+                                        }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 12))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.red)
+                                    .help("Remove instruction tab")
                                 }
-                                .buttonStyle(.borderless)
-                                .foregroundStyle(.red)
-                                .help("Remove instruction tab")
                             }
+
+                            SettingsHairline(leadingInset: 14)
+
+                            SettingsGroupRow("Instruction Name") {
+                                AutoCommitTextField(
+                                    placeholder: "Instruction title",
+                                    text: Binding(
+                                        get: {
+                                            SafeCollectionHelper.value(
+                                                for: activeID,
+                                                in: model.customOCRInstructions,
+                                                keyPath: \.name,
+                                                default: ""
+                                            )
+                                        },
+                                        set: { newValue in
+                                            _ = SafeCollectionHelper.setValue(
+                                                newValue,
+                                                for: activeID,
+                                                in: &model.customOCRInstructions,
+                                                keyPath: \.name
+                                            )
+                                        }
+                                    ),
+                                    onCommit: model.commitAutoSave
+                                )
+                                .frame(width: 260)
+                            }
+
+                            SettingsHairline(leadingInset: 14)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Prompt")
+                                    .font(.system(size: 13, weight: .medium))
+
+                                AutoCommitTextEditor(
+                                    text: Binding(
+                                        get: {
+                                            SafeCollectionHelper.value(
+                                                for: activeID,
+                                                in: model.customOCRInstructions,
+                                                keyPath: \.instruction,
+                                                default: ""
+                                            )
+                                        },
+                                        set: { newValue in
+                                            _ = SafeCollectionHelper.setValue(
+                                                newValue,
+                                                for: activeID,
+                                                in: &model.customOCRInstructions,
+                                                keyPath: \.instruction
+                                            )
+                                        }
+                                    ),
+                                    onCommit: model.commitAutoSave
+                                )
+                                .frame(minHeight: 96)
+                                .padding(6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
+                                        .fill(Color(nsColor: .textBackgroundColor))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
+                                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: DS.hairline)
+                                )
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
                         }
-
-                        SettingsHairline(leadingInset: 14)
-
-                        SettingsGroupRow("Instruction Name") {
-                            AutoCommitTextField(
-                                placeholder: "Instruction title",
-                                text: $model.customOCRInstructions[index].name,
-                                onCommit: model.commitAutoSave
-                            )
-                            .frame(width: 260)
-                        }
-
-                        SettingsHairline(leadingInset: 14)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Prompt")
-                                .font(.system(size: 13, weight: .medium))
-
-                            AutoCommitTextEditor(
-                                text: $model.customOCRInstructions[index].instruction,
-                                onCommit: model.commitAutoSave
-                            )
-                            .frame(minHeight: 96)
-                            .padding(6)
-                            .background(
-                                RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
-                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: DS.hairline)
-                            )
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                        .id(activeID)
                     } else {
                         SettingsGroupRow(
                             "No Custom Instructions",
@@ -808,6 +839,39 @@ struct CustomOCRInstructionsSectionView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var instructionHeaderActions: some View {
+        HStack(spacing: 6) {
+            Button {
+                model.addCustomOCRInstruction()
+            } label: {
+                Label("New", systemImage: "plus")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Menu {
+                Section("Example Prompts (Inactive)") {
+                    ForEach(CustomOCRInstructionItem.defaultExamplePrompts) { preset in
+                        Button(preset.name) {
+                            model.loadExampleOCRInstruction(preset)
+                        }
+                    }
+                }
+                Divider()
+                Button("Import from File…") {
+                    model.importCustomOCRInstruction()
+                }
+            } label: {
+                Label("Load…", systemImage: "square.and.arrow.down")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .controlSize(.small)
+            .fixedSize()
+            .help("Load a built-in example prompt or import a saved .json or .txt file")
         }
     }
 
@@ -857,50 +921,7 @@ struct CustomOCRInstructionsSectionView: View {
                     .buttonStyle(.plain)
                     .help("\(tabTitle) — \(item.enabled ? "Active in OCR" : "Paused") (click to inspect or edit)")
                 }
-
-                Button {
-                    model.addCustomOCRInstruction()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("New")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .foregroundStyle(.secondary)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.Radius.md, style: .continuous)
-                            .strokeBorder(
-                                Color(nsColor: .separatorColor).opacity(0.7),
-                                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    model.importCustomOCRInstruction()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.system(size: 11))
-                        Text("Load…")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .foregroundStyle(.secondary)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.Radius.md, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Import a saved .json or .txt instruction")
             }
-            .padding(.vertical, 2)
         }
     }
 }

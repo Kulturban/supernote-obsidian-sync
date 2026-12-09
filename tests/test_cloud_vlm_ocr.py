@@ -405,8 +405,9 @@ def test_apply_cloud_visuals_replaces_placeholders_appends_missing_and_strips_in
         "Above sketch 1\n\n![[Attachments/Note/extracted_visuals/page-001-visual-001.jpeg]]\n\nBetween"
         in updated_md
     )
-    assert updated_md.endswith(
-        "End text\n\n![[Attachments/Note/extracted_visuals/page-001-visual-002.jpeg]]"
+    assert (
+        "Between\n\n![[Attachments/Note/extracted_visuals/page-001-visual-002.jpeg]]\n\nEnd text"
+        in updated_md
     )
 
 
@@ -508,7 +509,8 @@ def test_cloud_vlm_ocr_pdf_caches_pages_and_invalidates_on_provider_or_model_swi
     )
     assert len(api_calls) == 2
     assert "![[Attachments/Test/SketchNote/extracted_visuals/page-001-visual-001.jpeg]]" in md_first
-    assert "- [ ] #task follow up" in md_first
+    assert "#follow up" in md_first
+    assert "- [ ] #task" not in md_first
     assert (image_dir / "extracted_visuals" / "page-001-visual-001.jpeg").is_file()
 
     cache_data = module.load_page_cache(note_file)

@@ -58,12 +58,32 @@ struct CustomOCRInstructionItem: Identifiable, Codable, Equatable {
     var enabled: Bool
     var instruction: String
 
-    static let defaultTaskConversion = CustomOCRInstructionItem(
-        id: "task-conversion",
-        name: "Task Conversion",
-        enabled: true,
-        instruction: "If a handwritten line starts with '#', convert it into an Obsidian task checkbox line: '- [ ] #task <text>' (preserving the original task text)."
+    static let exampleMeetingActionItems = CustomOCRInstructionItem(
+        id: "example-meeting-action-items",
+        name: "Meeting & Action Items",
+        enabled: false,
+        instruction: "Organize handwritten meeting notes into clean sections (topics, key decisions, and follow-ups). Convert clearly marked to-dos, checkboxes, or explicit action items into Markdown task items ('- [ ] ...') while keeping owner names and dates intact. Do not invent tasks or change factual content."
     )
+
+    static let exampleStudyLectureNotes = CustomOCRInstructionItem(
+        id: "example-study-lecture-notes",
+        name: "Study & Lecture Notes",
+        enabled: false,
+        instruction: "Structure lecture and study notes clearly with concise bullet lists and sub-bullets. Highlight explicit definitions and key terms in **bold**, and preserve technical terms, formulas, symbols, and original language terminology verbatim."
+    )
+
+    static let exampleLightCleanup = CustomOCRInstructionItem(
+        id: "example-light-cleanup",
+        name: "Light Cleanup",
+        enabled: false,
+        instruction: "Fix only obvious handwriting spelling mistakes, broken word wraps, and unambiguous abbreviations so the Markdown reads cleanly. Preserve the original language, meaning, structure, and tone without adding explanations or new content."
+    )
+
+    static let defaultExamplePrompts: [CustomOCRInstructionItem] = [
+        .exampleMeetingActionItems,
+        .exampleStudyLectureNotes,
+        .exampleLightCleanup,
+    ]
 
     init(
         id: String = UUID().uuidString,
@@ -111,9 +131,9 @@ enum OCRReasoningEffort: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .minimal:
-            return "Minimal (spart Tokens)"
+            return "Minimal (fewer tokens)"
         case .low:
-            return "Low (Empfohlen)"
+            return "Low (Recommended)"
         case .medium:
             return "Medium"
         case .high:
@@ -136,9 +156,9 @@ enum AnnotatedPDFPagesMode: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .annotatedOnly:
-            return "Only annotated pages (Nur annotierte Seiten)"
+            return "Only annotated pages"
         case .allPages:
-            return "All pages (Alle Seiten)"
+            return "All pages"
         }
     }
 
@@ -160,9 +180,9 @@ enum AnnotatedPDFColorMode: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .color:
-            return "Color (Farbig)"
+            return "Color"
         case .bw:
-            return "Black & White (Schwarzweiss)"
+            return "Black & White"
         }
     }
 
@@ -197,11 +217,22 @@ enum OCRProvider: String, CaseIterable, Identifiable {
         case .openai:
             return "OpenAI"
         case .localOllama:
-            return "Local Ollama (Text Only)"
+            return "Local Ollama (Manual Layout)"
         case .hybridMarkerOlmocr:
-            return "Local Ollama + Visuals (Marker & Sync Edit)"
+            return "Local Ollama + Marker (Auto Layout · Experimental)"
         case .none:
             return "No OCR (PDF Embed Only)"
+        }
+    }
+
+    var providerDescription: String? {
+        switch self {
+        case .localOllama:
+            return "Define image crops, ignored areas, and H1–H4 headings manually in Sync Edit Studio."
+        case .hybridMarkerOlmocr:
+            return "Automatically detects sketches via Marker (experimental); manual Sync Edit regions also supported."
+        default:
+            return nil
         }
     }
 
@@ -402,7 +433,7 @@ struct SyncConfig: Codable {
         task_marker: "#",
         task_tag: "#task",
         custom_ocr_instruction: "",
-        custom_ocr_instructions: [.defaultTaskConversion],
+        custom_ocr_instructions: CustomOCRInstructionItem.defaultExamplePrompts,
         open_requires_obsidian_running: true,
         open_supernote_partner_before_sync: false,
         supernote_partner_app: "Supernote Partner",
@@ -734,8 +765,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var taskMarker = "#"
     @Published var taskTag = "#task"
     @Published var customOcrInstruction = ""
-    @Published var customOCRInstructions: [CustomOCRInstructionItem] = [.defaultTaskConversion]
-    @Published var selectedInstructionID: String? = CustomOCRInstructionItem.defaultTaskConversion.id
+    @Published var customOCRInstructions: [CustomOCRInstructionItem] = CustomOCRInstructionItem.defaultExamplePrompts
+    @Published var selectedInstructionID: String? = CustomOCRInstructionItem.defaultExamplePrompts.first?.id
     @Published var openRequiresObsidianRunning = true
     @Published var openSupernotePartnerBeforeSync = false
     @Published var supernotePartnerApp = "Supernote Partner"
@@ -773,7 +804,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var isInstallingOllamaModel = false
     @Published var ollamaInstallProgress: Double? = nil
     @Published var startAtLoginEnabled = false
-    @Published var selectedSection: SettingsSection = .setup
+    @Published var selectedSection: SettingsSection = .obsidianSettings
     @Published private(set) var lastSavedFormSnapshot: String = ""
 
     private let appSupportDir: URL
@@ -848,10 +879,8 @@ final class SettingsViewModel: ObservableObject {
             lastLoadedConfigSignature = currentFilesSignature()
             lastSavedFormSnapshot = currentFormSnapshot
             wasSetupReadyOnLastSave = setupReady
-            if setupReady && selectedSection == .setup {
+            if selectedSection == .setup {
                 selectedSection = .obsidianSettings
-            } else if !setupReady {
-                selectedSection = .setup
             }
             statusIsError = false
             statusMessage = "Settings loaded."
@@ -1063,21 +1092,29 @@ final class SettingsViewModel: ObservableObject {
         taskMarker = config.task_marker
         taskTag = config.task_tag
         customOcrInstruction = config.custom_ocr_instruction ?? ""
-        if let savedInstructions = config.custom_ocr_instructions, !savedInstructions.isEmpty {
-            customOCRInstructions = savedInstructions
-        } else {
-            var bootstrapped: [CustomOCRInstructionItem] = [.defaultTaskConversion]
-            let legacy = (config.custom_ocr_instruction ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !legacy.isEmpty {
-                bootstrapped.append(
-                    CustomOCRInstructionItem(
-                        name: "Custom Instruction",
-                        enabled: true,
-                        instruction: legacy
-                    )
+        let promptMigration = CustomOCRPromptMigration.migrate(
+            savedItems: config.custom_ocr_instructions,
+            legacySingleInstruction: config.custom_ocr_instruction,
+            id: { $0.id },
+            name: { $0.name },
+            instruction: { $0.instruction },
+            makeDefaults: { CustomOCRInstructionItem.defaultExamplePrompts },
+            makeLegacyItem: { legacyText in
+                CustomOCRInstructionItem(
+                    name: "Custom Instruction",
+                    enabled: true,
+                    instruction: legacyText
                 )
             }
-            customOCRInstructions = bootstrapped
+        )
+        customOCRInstructions = promptMigration.items
+        if promptMigration.didMigrateLegacyDefault && FileManager.default.fileExists(atPath: configURL.path) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, FileManager.default.fileExists(atPath: self.configURL.path) else {
+                    return
+                }
+                self.save(showFeedback: false)
+            }
         }
         if let currentInstructionID = selectedInstructionID,
            customOCRInstructions.contains(where: { $0.id == currentInstructionID }) {
@@ -1854,16 +1891,11 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func removeNotebook(_ notebook: NotebookConfig) {
-        let removedIndex = notebooks.firstIndex(where: { $0.id == notebook.id })
-        notebooks.removeAll { $0.id == notebook.id }
-        if selectedNotebookID == notebook.id {
-            if let idx = removedIndex, !notebooks.isEmpty {
-                let nextIndex = min(idx, notebooks.count - 1)
-                selectedNotebookID = notebooks[nextIndex].id
-            } else {
-                selectedNotebookID = notebooks.first?.id
-            }
-        }
+        _ = SafeCollectionHelper.removeItem(
+            id: notebook.id,
+            from: &notebooks,
+            selectedID: &selectedNotebookID
+        )
         statusIsError = false
         statusMessage = "Removed folder."
         commitAutoSave()
@@ -1871,39 +1903,33 @@ final class SettingsViewModel: ObservableObject {
 
     // MARK: Custom OCR Instructions
 
-    var isHashTaskConversionEnabled: Bool {
-        get {
-            if let match = customOCRInstructions.first(where: {
-                let id = $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let name = $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                return id == "task-conversion" || name == "task conversion"
-            }) {
-                return match.enabled
-            }
-            return true
-        }
-        set {
-            if let idx = customOCRInstructions.firstIndex(where: {
-                let id = $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let name = $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                return id == "task-conversion" || name == "task conversion"
-            }) {
-                customOCRInstructions[idx].enabled = newValue
-            } else {
-                var item = CustomOCRInstructionItem.defaultTaskConversion
-                item.enabled = newValue
-                customOCRInstructions.insert(item, at: 0)
-            }
-            commitAutoSave()
-        }
-    }
-
     var selectedCustomOCRInstruction: CustomOCRInstructionItem? {
         if let id = selectedInstructionID,
            let match = customOCRInstructions.first(where: { $0.id == id }) {
             return match
         }
         return customOCRInstructions.first
+    }
+
+    func loadExampleOCRInstruction(_ template: CustomOCRInstructionItem) {
+        if let existing = customOCRInstructions.first(where: { $0.id == template.id }) {
+            selectedInstructionID = existing.id
+            statusIsError = false
+            statusMessage = "Selected example prompt '\(existing.name)'."
+            return
+        }
+
+        let item = CustomOCRInstructionItem(
+            id: template.id,
+            name: template.name,
+            enabled: false,
+            instruction: template.instruction
+        )
+        customOCRInstructions.append(item)
+        selectedInstructionID = item.id
+        statusIsError = false
+        statusMessage = "Loaded example prompt '\(item.name)' (inactive)."
+        commitAutoSave()
     }
 
     func addCustomOCRInstruction() {
@@ -1921,16 +1947,11 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func removeCustomOCRInstruction(_ item: CustomOCRInstructionItem) {
-        let removedIndex = customOCRInstructions.firstIndex(where: { $0.id == item.id })
-        customOCRInstructions.removeAll { $0.id == item.id }
-        if selectedInstructionID == item.id {
-            if let idx = removedIndex, !customOCRInstructions.isEmpty {
-                let nextIndex = min(idx, customOCRInstructions.count - 1)
-                selectedInstructionID = customOCRInstructions[nextIndex].id
-            } else {
-                selectedInstructionID = customOCRInstructions.first?.id
-            }
-        }
+        _ = SafeCollectionHelper.removeItem(
+            id: item.id,
+            from: &customOCRInstructions,
+            selectedID: &selectedInstructionID
+        )
         statusIsError = false
         statusMessage = "Removed instruction '\(item.name)'."
         commitAutoSave()
@@ -2014,7 +2035,7 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func chooseSupernoteFolder(for notebook: NotebookConfig) {
-        guard let index = notebooks.firstIndex(where: { $0.id == notebook.id }) else {
+        guard notebooks.contains(where: { $0.id == notebook.id }) else {
             return
         }
 
@@ -2022,10 +2043,13 @@ final class SettingsViewModel: ObservableObject {
             title: "Choose Supernote Folder",
             initialDirectory: suggestedSupernotePartnerFolderURL()
         ) { url in
-            self.notebooks[index].source_dir = url.path
+            guard let currentIndex = self.notebooks.firstIndex(where: { $0.id == notebook.id }) else {
+                return
+            }
+            self.notebooks[currentIndex].source_dir = url.path
 
-            if self.notebooks[index].name.isEmpty {
-                self.notebooks[index].name = url.lastPathComponent
+            if self.notebooks[currentIndex].name.isEmpty {
+                self.notebooks[currentIndex].name = url.lastPathComponent
             }
             self.commitAutoSave()
         }
@@ -2046,12 +2070,15 @@ final class SettingsViewModel: ObservableObject {
             initialDirectory: startURL,
             canCreateDirectories: true
         ) { url in
+            guard let currentIndex = self.notebooks.firstIndex(where: { $0.id == notebook.id }) else {
+                return
+            }
             let formatted = VaultPathResolver.formatStoredFolderPath(
                 chosenURL: url,
                 defaultVaultDir: self.vaultDir,
                 allowDotForVaultRoot: true
             )
-            self.notebooks[index].obsidian_note_folder = formatted
+            self.notebooks[currentIndex].obsidian_note_folder = formatted
             self.commitAutoSave()
         }
     }
@@ -2094,14 +2121,17 @@ final class SettingsViewModel: ObservableObject {
             initialDirectory: startURL,
             canCreateDirectories: true
         ) { url in
+            guard let currentIndex = self.notebooks.firstIndex(where: { $0.id == notebook.id }) else {
+                return
+            }
             if let effectiveVaultRoot {
                 let formatted = VaultPathResolver.formatStoredAttachmentPath(
                     chosenURL: url,
                     effectiveVaultRoot: effectiveVaultRoot
                 )
-                self.notebooks[index].attachment_folder = formatted.isEmpty ? "." : formatted
+                self.notebooks[currentIndex].attachment_folder = formatted.isEmpty ? "." : formatted
             } else {
-                self.notebooks[index].attachment_folder = url.resolvingSymlinksInPath().standardizedFileURL.path
+                self.notebooks[currentIndex].attachment_folder = url.resolvingSymlinksInPath().standardizedFileURL.path
             }
             self.commitAutoSave()
         }
@@ -3835,7 +3865,7 @@ struct SettingsView: View {
                 .font(.footnote)
                 .foregroundColor(.secondary)
 
-                Text("If Supsidian cannot find marker_single, an absolute path is safer than just marker_single. Marker is optional; Local Ollama (Text Only) and Sync Edit Mode work without Marker.")
+                Text("If Supsidian cannot find marker_single, an absolute path is safer than just marker_single. Marker is optional; Local Ollama (Manual Layout) and Sync Edit Mode work without Marker.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4076,21 +4106,47 @@ struct SettingsView: View {
                 .padding(.vertical, 2)
             }
 
-            if let activeItem = model.selectedCustomOCRInstruction,
-               let index = model.customOCRInstructions.firstIndex(where: { $0.id == activeItem.id }) {
+            if let activeItem = model.selectedCustomOCRInstruction {
+                let activeID = activeItem.id
+
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
-                        Toggle("Active (include in every OCR run)", isOn: $model.customOCRInstructions[index].enabled)
-                            .toggleStyle(.switch)
+                        Toggle(
+                            "Active (include in every OCR run)",
+                            isOn: Binding(
+                                get: {
+                                    SafeCollectionHelper.value(
+                                        for: activeID,
+                                        in: model.customOCRInstructions,
+                                        keyPath: \.enabled,
+                                        default: false
+                                    )
+                                },
+                                set: { newValue in
+                                    _ = SafeCollectionHelper.setValue(
+                                        newValue,
+                                        for: activeID,
+                                        in: &model.customOCRInstructions,
+                                        keyPath: \.enabled
+                                    )
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
 
                         Spacer()
 
                         Button("Save…") {
-                            model.exportCustomOCRInstruction(model.customOCRInstructions[index])
+                            if let current = model.customOCRInstructions.first(where: { $0.id == activeID }) {
+                                model.exportCustomOCRInstruction(current)
+                            }
                         }
 
                         Button("Remove") {
-                            model.removeCustomOCRInstruction(model.customOCRInstructions[index])
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                            if let current = model.customOCRInstructions.first(where: { $0.id == activeID }) {
+                                model.removeCustomOCRInstruction(current)
+                            }
                         }
                     }
 
@@ -4098,21 +4154,57 @@ struct SettingsView: View {
 
                     SettingField(
                         title: "Instruction name",
-                        text: $model.customOCRInstructions[index].name
+                        text: Binding(
+                            get: {
+                                SafeCollectionHelper.value(
+                                    for: activeID,
+                                    in: model.customOCRInstructions,
+                                    keyPath: \.name,
+                                    default: ""
+                                )
+                            },
+                            set: { newValue in
+                                _ = SafeCollectionHelper.setValue(
+                                    newValue,
+                                    for: activeID,
+                                    in: &model.customOCRInstructions,
+                                    keyPath: \.name
+                                )
+                            }
+                        )
                     )
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Instruction prompt")
                             .font(.headline)
 
-                        TextEditor(text: $model.customOCRInstructions[index].instruction)
-                            .font(.system(.body, design: .default))
-                            .frame(minHeight: 110)
-                            .padding(6)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.secondary.opacity(0.25))
+                        TextEditor(
+                            text: Binding(
+                                get: {
+                                    SafeCollectionHelper.value(
+                                        for: activeID,
+                                        in: model.customOCRInstructions,
+                                        keyPath: \.instruction,
+                                        default: ""
+                                    )
+                                },
+                                set: { newValue in
+                                    _ = SafeCollectionHelper.setValue(
+                                        newValue,
+                                        for: activeID,
+                                        in: &model.customOCRInstructions,
+                                        keyPath: \.instruction
+                                    )
+                                }
                             )
+                        )
+                        .font(.system(.body, design: .default))
+                        .frame(minHeight: 110)
+                        .padding(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.secondary.opacity(0.25))
+                        )
                     }
 
                     Text("All active instruction tabs are automatically included for every OCR method (Mistral, Gemini, Claude, OpenAI, Local Ollama, and Hybrid Marker).")
@@ -4120,6 +4212,7 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .id(activeID)
                 .padding(14)
                 .background(
                     RoundedRectangle(cornerRadius: 14)
@@ -4194,11 +4287,11 @@ struct SettingsView: View {
                     Divider()
 
                     Toggle(
-                        "Open Supernote Partner before Sync Now",
+                        "Open Supernote Partner before Sync All",
                         isOn: $model.openSupernotePartnerBeforeSync
                     )
 
-                    Text("Optional: open Supernote Partner first, wait briefly for it to sync notes locally, then run Supsidian.")
+                    Text("Used only for pulling cloud updates via Refresh or Sync All. Local edits (Save & Sync in Edit Studio, Sync Selected, and single-file syncs) always run immediately.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4210,7 +4303,7 @@ struct SettingsView: View {
                         )
 
                         HStack(alignment: .center) {
-                            Text("Delay before Supsidian sync")
+                            Text("Cloud pull delay")
                                 .font(.headline)
 
                             Spacer()
@@ -4291,15 +4384,16 @@ struct SettingsView: View {
     // MARK: Components inside main view
 
     private func notebookCard(_ notebook: NotebookConfig) -> some View {
-        guard let index = model.notebooks.firstIndex(where: { $0.id == notebook.id }) else {
+        guard let currentNotebook = model.notebooks.first(where: { $0.id == notebook.id }) else {
             return AnyView(EmptyView())
         }
+        let activeID = currentNotebook.id
 
         return AnyView(
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(model.notebooks[index].name.isEmpty ? "Unnamed Folder" : model.notebooks[index].name)
+                        Text(currentNotebook.name.isEmpty ? "Unnamed Folder" : currentNotebook.name)
                             .font(.title3)
                             .bold()
 
@@ -4311,7 +4405,10 @@ struct SettingsView: View {
                     Spacer()
 
                     Button("Remove") {
-                        model.removeNotebook(notebook)
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        if let current = model.notebooks.first(where: { $0.id == activeID }) {
+                            model.removeNotebook(current)
+                        }
                     }
                 }
 
@@ -4319,35 +4416,133 @@ struct SettingsView: View {
 
                 SettingField(
                     title: "Name",
-                    text: $model.notebooks[index].name
+                    text: Binding(
+                        get: {
+                            SafeCollectionHelper.value(
+                                for: activeID,
+                                in: model.notebooks,
+                                keyPath: \.name,
+                                default: ""
+                            )
+                        },
+                        set: { newValue in
+                            _ = SafeCollectionHelper.setValue(
+                                newValue,
+                                for: activeID,
+                                in: &model.notebooks,
+                                keyPath: \.name
+                            )
+                        }
+                    )
                 )
 
                 SettingField(
                     title: "Supernote folder",
-                    text: $model.notebooks[index].source_dir,
+                    text: Binding(
+                        get: {
+                            SafeCollectionHelper.value(
+                                for: activeID,
+                                in: model.notebooks,
+                                keyPath: \.source_dir,
+                                default: ""
+                            )
+                        },
+                        set: { newValue in
+                            _ = SafeCollectionHelper.setValue(
+                                newValue,
+                                for: activeID,
+                                in: &model.notebooks,
+                                keyPath: \.source_dir
+                            )
+                        }
+                    ),
                     buttonTitle: "Choose…",
-                    action: { model.chooseSupernoteFolder(for: notebook) }
+                    action: {
+                        if let current = model.notebooks.first(where: { $0.id == activeID }) {
+                            model.chooseSupernoteFolder(for: current)
+                        }
+                    }
                 )
 
                 SettingField(
                     title: "Obsidian Markdown folder inside vault",
-                    text: $model.notebooks[index].obsidian_note_folder,
+                    text: Binding(
+                        get: {
+                            SafeCollectionHelper.value(
+                                for: activeID,
+                                in: model.notebooks,
+                                keyPath: \.obsidian_note_folder,
+                                default: ""
+                            )
+                        },
+                        set: { newValue in
+                            _ = SafeCollectionHelper.setValue(
+                                newValue,
+                                for: activeID,
+                                in: &model.notebooks,
+                                keyPath: \.obsidian_note_folder
+                            )
+                        }
+                    ),
                     buttonTitle: "Choose…",
-                    action: { model.chooseObsidianFolder(for: notebook) }
+                    action: {
+                        if let current = model.notebooks.first(where: { $0.id == activeID }) {
+                            model.chooseObsidianFolder(for: current)
+                        }
+                    }
                 )
 
                 SettingField(
                     title: "Obsidian attachment folder inside vault",
-                    text: $model.notebooks[index].attachment_folder,
+                    text: Binding(
+                        get: {
+                            SafeCollectionHelper.value(
+                                for: activeID,
+                                in: model.notebooks,
+                                keyPath: \.attachment_folder,
+                                default: ""
+                            )
+                        },
+                        set: { newValue in
+                            _ = SafeCollectionHelper.setValue(
+                                newValue,
+                                for: activeID,
+                                in: &model.notebooks,
+                                keyPath: \.attachment_folder
+                            )
+                        }
+                    ),
                     buttonTitle: "Choose…",
-                    action: { model.chooseAttachmentFolder(for: notebook) }
+                    action: {
+                        if let current = model.notebooks.first(where: { $0.id == activeID }) {
+                            model.chooseAttachmentFolder(for: current)
+                        }
+                    }
                 )
 
                 SettingField(
                     title: "State file",
-                    text: $model.notebooks[index].state_file
+                    text: Binding(
+                        get: {
+                            SafeCollectionHelper.value(
+                                for: activeID,
+                                in: model.notebooks,
+                                keyPath: \.state_file,
+                                default: ""
+                            )
+                        },
+                        set: { newValue in
+                            _ = SafeCollectionHelper.setValue(
+                                newValue,
+                                for: activeID,
+                                in: &model.notebooks,
+                                keyPath: \.state_file
+                            )
+                        }
+                    )
                 )
             }
+            .id(activeID)
             .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: 14)
@@ -4620,25 +4815,34 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         model.reloadIfChanged()
-        if model.setupReady && model.selectedSection == .setup {
+        if model.selectedSection == .setup {
             model.selectedSection = .obsidianSettings
         }
-        window?.makeKeyAndOrderFront(nil)
-        window?.display()
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowLifecycleManager.shared.present(window)
     }
 
     func showSetup() {
         model.load()
-        model.selectedSection = model.setupReady ? .obsidianSettings : .setup
-        window?.makeKeyAndOrderFront(nil)
-        window?.display()
-        NSApp.activate(ignoringOtherApps: true)
+        if model.setupReady {
+            model.selectedSection = .obsidianSettings
+            AppWindowLifecycleManager.shared.present(window)
+        } else {
+            OnboardingWizardWindowController.shared.show()
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidMiniaturize(window)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidDeminiaturize(window)
     }
 
     func windowWillClose(_ notification: Notification) {
         window?.makeFirstResponder(nil)
         model.flushPendingChangesOnClose()
+        AppWindowLifecycleManager.shared.windowWillClose(window)
     }
 }
 

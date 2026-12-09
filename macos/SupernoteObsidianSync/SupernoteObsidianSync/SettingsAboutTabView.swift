@@ -12,7 +12,7 @@ struct SettingsAboutTabView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Spacing.lg) {
+        VStack(alignment: .leading, spacing: DS.Spacing.section) {
             SettingsGroup {
                 HStack(spacing: DS.Spacing.md) {
                     Image(nsImage: NSApp.applicationIconImage)
@@ -56,8 +56,23 @@ struct SettingsAboutTabView: View {
 
             SettingsGroup(
                 "Diagnostics & Files",
+                icon: "stethoscope",
                 footer: "Diagnostics verify Python dependencies, OCR configuration, and folder access."
             ) {
+                SettingsGroupRow(
+                    "Setup Assistant",
+                    subtitle: "Walk through converter, Obsidian vault, folder, and OCR setup"
+                ) {
+                    Button {
+                        OnboardingWizardWindowController.shared.show()
+                    } label: {
+                        Label("Run Setup Assistant…", systemImage: "wand.and.stars")
+                    }
+                    .controlSize(.regular)
+                }
+
+                SettingsHairline(leadingInset: 14)
+
                 SettingsGroupRow(
                     "System Diagnostics",
                     subtitle: "Check vault, converter, OCR provider, and synced folders"

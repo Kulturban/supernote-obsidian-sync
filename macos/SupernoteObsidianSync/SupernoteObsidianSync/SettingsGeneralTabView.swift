@@ -10,9 +10,10 @@ struct SettingsGeneralTabView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Spacing.lg) {
+        VStack(alignment: .leading, spacing: DS.Spacing.section) {
             SettingsGroup(
                 "Default Obsidian Vault",
+                icon: "square.stack.3d.up",
                 footer: "Used as the default vault for relative folder paths and new folder mappings. Individual folders under Folders can also target any other Obsidian vault."
             ) {
                 PathChipRow(
@@ -27,6 +28,7 @@ struct SettingsGeneralTabView: View {
 
             SettingsGroup(
                 "Startup",
+                icon: "power",
                 footer: "Supsidian stays available in the menu bar. Syncing runs on demand when you trigger it."
             ) {
                 SettingsGroupRow(
@@ -47,7 +49,8 @@ struct SettingsGeneralTabView: View {
 
             SettingsGroup(
                 "Converter",
-                footer: "supernote-tool converts .note files to PDF locally before OCR."
+                icon: "wrench.and.screwdriver",
+                footer: "Supernote stores notes in a proprietary .note format that Obsidian and OCR models cannot read directly. supernote-tool runs locally on your Mac to convert .note files into PDFs and page images for OCR, Sync Edit Studio previews, and embedded PDFs in Obsidian."
             ) {
                 SettingsGroupRow(
                     "supernote-tool",
@@ -66,56 +69,50 @@ struct SettingsGeneralTabView: View {
                             model.autoDetectSupernoteTool()
                         }
                         .controlSize(.small)
+
+                        if !toolIsValid {
+                            Button("Install Guide…") {
+                                model.openSupernoteToolHelp()
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
 
                 SettingsHairline(leadingInset: 14)
 
-                DisclosureGroup(
+                SettingsDisclosureSection(
+                    "Custom Path Override",
                     isExpanded: Binding(
                         get: { showToolOverride || !toolIsValid },
                         set: { showToolOverride = $0 }
                     )
                 ) {
-                    VStack(alignment: .leading, spacing: 0) {
+                    PathChipRow(
+                        "Executable Path",
+                        subtitle: "Select a custom supernote-tool binary",
+                        path: model.supernoteToolPath,
+                        placeholder: "/opt/homebrew/bin/supernote-tool",
+                        icon: "terminal.fill",
+                        onChoose: model.chooseSupernoteTool
+                    )
+
+                    if toolIsValid {
                         SettingsHairline(leadingInset: 14)
 
-                        PathChipRow(
-                            "Executable Path",
-                            subtitle: "Override binary location manually",
-                            path: model.supernoteToolPath,
-                            placeholder: "/opt/homebrew/bin/supernote-tool",
-                            icon: "terminal.fill",
-                            onChoose: model.chooseSupernoteTool
-                        )
-
-                        SettingsHairline(leadingInset: 14)
-
-                        SettingsGroupRow("Manual Path") {
-                            HStack(spacing: DS.Spacing.xs) {
-                                AutoCommitTextField(
-                                    placeholder: "/opt/homebrew/bin/supernote-tool",
-                                    text: $model.supernoteToolPath,
-                                    monospaced: true,
-                                    onCommit: model.commitAutoSave
-                                )
-                                .frame(maxWidth: 280)
-
-                                Button("Install Guide…") {
-                                    model.openSupernoteToolHelp()
-                                }
-                                .controlSize(.small)
+                        HStack {
+                            Spacer()
+                            Button("Install Guide…") {
+                                model.openSupernoteToolHelp()
                             }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
                         }
-                    }
-                } label: {
-                    Text("Path Override & Setup")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8)
+                    }
                 }
-                .padding(.trailing, 14)
             }
 
             if model.statusIsError && !model.statusMessage.isEmpty {

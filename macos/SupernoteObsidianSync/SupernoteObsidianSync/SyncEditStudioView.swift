@@ -13,7 +13,6 @@ struct SyncEditStudioView: View {
     @State private var selectedRegionID: String?
     @State private var showNoteNamePopover = false
     @State private var showFolderPopover = false
-    @State private var showSavedFeedback = false
 
     private let canvasInsets = SyncEditCanvasInsets(
         leading: 36,
@@ -56,7 +55,6 @@ struct SyncEditStudioView: View {
         .onChange(of: viewModel.notePath) { _, _ in
             zoomMode = .fit
             selectedRegionID = nil
-            showSavedFeedback = false
             showNoteNamePopover = false
             showFolderPopover = false
         }
@@ -232,7 +230,13 @@ struct SyncEditStudioView: View {
             HStack(spacing: 6) {
                 TextField(
                     viewModel.defaultNoteName.isEmpty ? "Note title" : viewModel.defaultNoteName,
-                    text: $viewModel.customNoteName
+                    text: Binding(
+                        get: { viewModel.customNoteName },
+                        set: { newValue in
+                            viewModel.customNoteName = newValue
+                            viewModel.scheduleAutoSave(immediate: false)
+                        }
+                    )
                 )
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
@@ -296,6 +300,7 @@ struct SyncEditStudioView: View {
                         set: { newValue in
                             viewModel.customObsidianFolder = newValue
                             viewModel.destinationValidationError = ""
+                            viewModel.scheduleAutoSave(immediate: false)
                         }
                     )
                 )
@@ -315,6 +320,8 @@ struct SyncEditStudioView: View {
                     }
                 }
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
 
             if let liveError {
@@ -437,6 +444,13 @@ struct SyncEditStudioView: View {
                                         caption: newCaption
                                     )
                                 },
+                                onUpdateHeadingLevel: { newLevel in
+                                    viewModel.updateRegionHeadingLevel(
+                                        onPage: currentPage.page_number,
+                                        regionID: region.id,
+                                        level: newLevel
+                                    )
+                                },
                                 onRemove: {
                                     if selectedRegionID == region.id {
                                         selectedRegionID = nil
@@ -458,7 +472,7 @@ struct SyncEditStudioView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    Text("The full page will be processed with OCR. Drag on the sheet to mark an Image or Ignore region.")
+                    Text("The full page will be processed with OCR. Drag on the sheet to mark an Image, Ignore, or Heading region.")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -503,12 +517,10 @@ struct SyncEditStudioView: View {
                                 activeTool: viewModel.activeTool,
                                 selectedRegionID: $selectedRegionID,
                                 onAddRegion: { box in
-                                    showSavedFeedback = false
                                     viewModel.addRegion(onPage: currentPage.page_number, box2D: box)
                                     selectedRegionID = viewModel.currentPage?.regions.last?.id
                                 },
                                 onUpdateRegion: { regionID, box in
-                                    showSavedFeedback = false
                                     viewModel.updateRegion(
                                         onPage: currentPage.page_number,
                                         regionID: regionID,
@@ -516,7 +528,6 @@ struct SyncEditStudioView: View {
                                     )
                                 },
                                 onRemoveRegion: { regionID in
-                                    showSavedFeedback = false
                                     if selectedRegionID == regionID {
                                         selectedRegionID = nil
                                     }
@@ -546,7 +557,13 @@ struct SyncEditStudioView: View {
     }
 
     private func floatingToolCapsule(for currentPage: SyncEditPreviewPage) -> some View {
-        FloatingToolCapsuleContainer {
+        let selectedHeadingRegion = currentPage.regions.first {
+            $0.id == selectedRegionID && $0.kind == .heading
+        }
+        let showHeadingLevels = viewModel.activeTool == .heading || selectedHeadingRegion != nil
+        let displayedHeadingLevel = selectedHeadingRegion?.effectiveHeadingLevel ?? viewModel.activeHeadingLevel
+
+        return FloatingToolCapsuleContainer {
             HStack(spacing: 4) {
                 ForEach(SyncEditRegionKind.allCases) { kind in
                     FloatingToolModeButton(
@@ -555,6 +572,38 @@ struct SyncEditStudioView: View {
                     ) {
                         viewModel.activeTool = kind
                     }
+                }
+
+                if showHeadingLevels {
+                    HStack(spacing: 2) {
+                        ForEach(1...4, id: \.self) { level in
+                            let isLevelSelected = displayedHeadingLevel == level
+                            Button {
+                                viewModel.activeHeadingLevel = level
+                                if let headingRegion = selectedHeadingRegion {
+                                    viewModel.updateRegionHeadingLevel(
+                                        onPage: currentPage.page_number,
+                                        regionID: headingRegion.id,
+                                        level: level
+                                    )
+                                }
+                            } label: {
+                                Text("H\(level)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(isLevelSelected ? .white : .secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(isLevelSelected ? Color.purple : Color.primary.opacity(0.06))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help("Markdown Heading Level \(level) (\(String(repeating: "#", count: level)))")
+                        }
+                    }
+                    .padding(.leading, 2)
                 }
 
                 Rectangle()
@@ -568,18 +617,16 @@ struct SyncEditStudioView: View {
                     isDisabled: currentPage.regions.isEmpty,
                     helpText: "Undo last region on page (⌘Z)"
                 ) {
-                    showSavedFeedback = false
                     viewModel.undoLastRegionOnCurrentPage()
                 }
                 .keyboardShortcut("z", modifiers: [.command])
 
                 FloatingToolUtilityButton(
-                    title: "Clear Page",
+                    title: "Clear",
                     systemImage: "trash",
                     isDisabled: currentPage.regions.isEmpty,
                     helpText: "Remove all regions on this page"
                 ) {
-                    showSavedFeedback = false
                     selectedRegionID = nil
                     viewModel.clearCurrentPageRegions()
                 }
@@ -682,7 +729,7 @@ struct SyncEditStudioView: View {
             Spacer()
 
             HStack(spacing: DS.Spacing.xs) {
-                if showSavedFeedback {
+                if case .saved = viewModel.autoSaveStatus {
                     HStack(spacing: 4) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 11.5))
@@ -692,6 +739,10 @@ struct SyncEditStudioView: View {
                             .foregroundStyle(.secondary)
                     }
                     .transition(.opacity)
+                } else if case .saving = viewModel.autoSaveStatus {
+                    Text("Saving…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.tertiary)
                 }
 
                 let total = viewModel.totalRegionCount
@@ -707,20 +758,14 @@ struct SyncEditStudioView: View {
             }
 
             Button("Cancel") {
+                viewModel.cancelSessionAndRestoreDiskState()
                 onClose()
             }
             .controlSize(.regular)
 
-            Button("Save Regions") {
-                if viewModel.saveRegionsToDisk() {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        showSavedFeedback = true
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            showSavedFeedback = false
-                        }
-                    }
+            Button("Save & Close") {
+                if viewModel.saveAndFlush() {
+                    onClose()
                 } else if !viewModel.destinationValidationError.isEmpty {
                     showFolderPopover = true
                 }
@@ -729,7 +774,7 @@ struct SyncEditStudioView: View {
             .disabled(viewModel.isLoading || viewModel.pages.isEmpty)
 
             Button {
-                if viewModel.saveRegionsToDisk() {
+                if viewModel.saveAndFlush() {
                     let targetPath = viewModel.notePath
                     let targetFolder = viewModel.folderName.isEmpty ? nil : viewModel.folderName
                     onClose()
@@ -1029,7 +1074,7 @@ private struct StudioRegionOverlay: View {
                     Image(systemName: region.kind.systemImage)
                         .font(.system(size: 9.5, weight: .bold))
 
-                    Text("#\(index) \(region.kind.shortLabel)")
+                    Text("#\(index) \(region.badgeLabel)")
                         .font(.system(size: 10.5, weight: .semibold))
                         .lineLimit(1)
 
@@ -1118,12 +1163,14 @@ private struct FloatingToolModeButton: View {
             HStack(spacing: 5) {
                 Image(systemName: kind.systemImage)
                     .font(.system(size: 11.5, weight: .semibold))
-                Text(kind.displayName)
+                Text(kind.capsuleLabel)
                     .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(isSelected ? .white : .primary)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .fixedSize()
             .background(
                 Capsule(style: .continuous)
                     .fill(
@@ -1154,10 +1201,12 @@ private struct FloatingToolUtilityButton: View {
                     .font(.system(size: 11, weight: .medium))
                 Text(title)
                     .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(isDisabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
+            .fixedSize()
             .background(
                 Capsule(style: .continuous)
                     .fill(isHovered && !isDisabled ? Color.primary.opacity(0.09) : Color.clear)
@@ -1303,6 +1352,7 @@ private struct StudioSidebarRegionCard: View {
     let isSelected: Bool
     let onSelect: () -> Void
     let onUpdateCaption: (String) -> Void
+    let onUpdateHeadingLevel: (Int) -> Void
     let onRemove: () -> Void
 
     var body: some View {
@@ -1312,7 +1362,7 @@ private struct StudioSidebarRegionCard: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(region.kind.color)
 
-                Text("#\(index) \(region.kind.shortLabel)")
+                Text("#\(index) \(region.badgeLabel)")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
 
@@ -1341,6 +1391,26 @@ private struct StudioSidebarRegionCard: View {
                 )
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11.5))
+            } else if region.kind == .heading {
+                HStack(spacing: 4) {
+                    ForEach(1...4, id: \.self) { level in
+                        let selected = region.effectiveHeadingLevel == level
+                        Button {
+                            onUpdateHeadingLevel(level)
+                        } label: {
+                            Text("H\(level)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(selected ? .white : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
+                                        .fill(selected ? Color.purple : Color.primary.opacity(0.06))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
         .padding(.horizontal, 9)

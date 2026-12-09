@@ -583,8 +583,34 @@ struct MenuSetupStatusView: View {
     }
 }
 
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.onOpenSettings = {
+            SettingsWindowController.shared.show()
+        }
+        AppWindowLifecycleManager.shared.ensureMainMenu()
+
+        DispatchQueue.main.async {
+            let model = SettingsViewModel()
+            if !model.setupReady {
+                OnboardingWizardWindowController.shared.show()
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        AppWindowLifecycleManager.shared.handleReopen()
+    }
+}
+
 @main
 struct SupernoteObsidianSyncApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var runner = CommandRunner.shared
 
     var body: some Scene {
@@ -722,7 +748,8 @@ final class CommandRunner: ObservableObject {
     func runSyncNow(
         model: SettingsViewModel,
         folderName: String? = nil,
-        noteFilePath: String? = nil
+        noteFilePath: String? = nil,
+        skipStabilityWait: Bool = false
     ) {
         let trimmedFolder = folderName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedFile = noteFilePath?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -746,11 +773,22 @@ final class CommandRunner: ObservableObject {
             contextSummary = "All configured folders"
         }
 
+        if skipStabilityWait {
+            syncArguments.append("--no-stability-wait")
+        }
+
+        let allowPartnerPull = SyncPartnerPullPolicy.shouldOpenSupernotePartnerBeforeSync(
+            settingEnabled: model.openSupernotePartnerBeforeSync,
+            folderName: trimmedFolder,
+            filePaths: trimmedFile.map { [$0] } ?? []
+        )
+
         executeSyncCommand(
             model: model,
             syncArguments: syncArguments,
             windowTitle: windowTitle,
-            contextSummary: contextSummary
+            contextSummary: contextSummary,
+            shouldOpenPartner: allowPartnerPull
         )
     }
 
@@ -782,7 +820,8 @@ final class CommandRunner: ObservableObject {
             model: model,
             syncArguments: syncArguments,
             windowTitle: "Sync Selected (\(uniquePaths.count) files)",
-            contextSummary: "\(uniquePaths.count) selected files"
+            contextSummary: "\(uniquePaths.count) selected files",
+            shouldOpenPartner: false
         )
     }
 
@@ -790,11 +829,11 @@ final class CommandRunner: ObservableObject {
         model: SettingsViewModel,
         syncArguments: [String],
         windowTitle: String,
-        contextSummary: String
+        contextSummary: String,
+        shouldOpenPartner: Bool
     ) {
         guard !isSyncing && !isRefreshingFiles else { return }
 
-        let shouldOpenPartner = model.openSupernotePartnerBeforeSync
         let partnerApp = model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Supernote Partner"
             : model.supernotePartnerApp.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -928,9 +967,9 @@ final class CommandRunner: ObservableObject {
         if let parsedDelay,
            parsedDelay > 0,
            !UInt64(parsedDelay).multipliedReportingOverflow(by: 1_000_000_000).overflow {
-            delaySeconds = min(parsedDelay, 10)
+            delaySeconds = min(parsedDelay, 120)
         } else {
-            delaySeconds = 6
+            delaySeconds = 10
         }
 
         isRefreshingFiles = true
@@ -1741,9 +1780,7 @@ final class OutputWindowController: NSWindowController, NSWindowDelegate {
     func bringToFront() {
         guard let window else { return }
         window.level = .normal
-        showWindow(nil)
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowLifecycleManager.shared.present(window)
     }
 
     init(title: String, text: String) {
@@ -1809,8 +1846,7 @@ final class OutputWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func show() {
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        AppWindowLifecycleManager.shared.present(window)
         window?.display()
     }
 
@@ -1821,12 +1857,19 @@ final class OutputWindowController: NSWindowController, NSWindowDelegate {
 
         window?.contentView?.needsDisplay = true
         window?.display()
-        window?.makeKeyAndOrderFront(nil)
+        AppWindowLifecycleManager.shared.present(window)
+    }
 
-        NSApp.activate(ignoringOtherApps: true)
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidMiniaturize(window)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidDeminiaturize(window)
     }
 
     func windowWillClose(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowWillClose(window)
         onClose?()
     }
 }
@@ -1836,6 +1879,7 @@ final class OutputWindowController: NSWindowController, NSWindowDelegate {
 enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
     case image = "image"
     case ignore = "ignore"
+    case heading = "heading"
 
     var id: String { rawValue }
 
@@ -1845,6 +1889,19 @@ enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
             return "Image Region"
         case .ignore:
             return "Ignore OCR"
+        case .heading:
+            return "Heading"
+        }
+    }
+
+    var capsuleLabel: String {
+        switch self {
+        case .image:
+            return "Image"
+        case .ignore:
+            return "Ignore"
+        case .heading:
+            return "Heading"
         }
     }
 
@@ -1854,6 +1911,8 @@ enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
             return "Image"
         case .ignore:
             return "Ignore"
+        case .heading:
+            return "Heading"
         }
     }
 
@@ -1863,6 +1922,8 @@ enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
             return "photo"
         case .ignore:
             return "eye.slash"
+        case .heading:
+            return "textformat.size"
         }
     }
 
@@ -1872,6 +1933,8 @@ enum SyncEditRegionKind: String, Codable, CaseIterable, Identifiable {
             return .blue
         case .ignore:
             return .red
+        case .heading:
+            return .purple
         }
     }
 }
@@ -1882,17 +1945,54 @@ struct SyncEditRegionItem: Codable, Identifiable, Equatable {
     /// Normalized 0...1000 coordinates: [ymin, xmin, ymax, xmax]
     var box_2d: [Int]
     var caption: String?
+    var heading_level: Int?
 
     init(
         id: String = UUID().uuidString,
         kind: SyncEditRegionKind,
         box_2d: [Int],
-        caption: String? = nil
+        caption: String? = nil,
+        heading_level: Int? = nil
     ) {
         self.id = id
         self.kind = kind
         self.box_2d = box_2d
         self.caption = caption
+        if kind == .heading {
+            self.heading_level = min(4, max(1, heading_level ?? 2))
+        } else {
+            self.heading_level = nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case box_2d
+        case caption
+        case heading_level
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.kind = try container.decode(SyncEditRegionKind.self, forKey: .kind)
+        self.box_2d = try container.decode([Int].self, forKey: .box_2d)
+        self.caption = try container.decodeIfPresent(String.self, forKey: .caption)
+        if self.kind == .heading {
+            let decodedLevel = try container.decodeIfPresent(Int.self, forKey: .heading_level) ?? 2
+            self.heading_level = min(4, max(1, decodedLevel))
+        } else {
+            self.heading_level = nil
+        }
+    }
+
+    var effectiveHeadingLevel: Int {
+        min(4, max(1, heading_level ?? 2))
+    }
+
+    var badgeLabel: String {
+        kind == .heading ? "H\(effectiveHeadingLevel)" : kind.shortLabel
     }
 
     var ymin: CGFloat { CGFloat(box_2d.count == 4 ? box_2d[0] : 0) }
@@ -1964,6 +2064,13 @@ private final class VaultConstrainedOpenPanelDelegate: NSObject, NSOpenSavePanel
 
 @MainActor
 final class SyncEditViewModel: ObservableObject {
+    enum AutoSaveStatus: Equatable {
+        case idle
+        case saving
+        case saved
+        case error(String)
+    }
+
     @Published var isLoading = false
     @Published var errorMessage = ""
     @Published var statusMessage = ""
@@ -1980,9 +2087,15 @@ final class SyncEditViewModel: ObservableObject {
     @Published var pages: [SyncEditPreviewPage] = []
     @Published var selectedPageNumber: Int = 1
     @Published var activeTool: SyncEditRegionKind = .image
+    @Published var activeHeadingLevel: Int = 2
     @Published var activeOCRProvider: OCRProvider = .localOllama
+    @Published var autoSaveStatus: AutoSaveStatus = .idle
 
     private var activeOpenPanelDelegate: VaultConstrainedOpenPanelDelegate?
+    private var initialDiskFileExisted = false
+    private var initialDiskFileData: Data? = nil
+    private var autoSaveTask: Task<Void, Never>? = nil
+    private var isCancelling = false
 
     var configuredVaultURL: URL? {
         VaultPathResolver.expandedStandardizedURL(for: vaultDir)
@@ -2056,6 +2169,12 @@ final class SyncEditViewModel: ObservableObject {
     }
 
     func load(noteFilePath: String, folderName: String?) {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        isCancelling = false
+        autoSaveStatus = .idle
+        initialDiskFileExisted = false
+        initialDiskFileData = nil
         isLoading = true
         errorMessage = ""
         destinationValidationError = ""
@@ -2086,6 +2205,17 @@ final class SyncEditViewModel: ObservableObject {
                     self.folderName = payload.folder_name
                 }
                 self.editRegionsPath = payload.edit_regions_path
+                if !payload.edit_regions_path.isEmpty {
+                    let diskURL = URL(fileURLWithPath: payload.edit_regions_path)
+                    if FileManager.default.fileExists(atPath: diskURL.path),
+                       let existingData = try? Data(contentsOf: diskURL) {
+                        self.initialDiskFileExisted = true
+                        self.initialDiskFileData = existingData
+                    } else {
+                        self.initialDiskFileExisted = false
+                        self.initialDiskFileData = nil
+                    }
+                }
                 self.pages = payload.pages
                 self.selectedPageNumber = payload.pages.first?.page_number ?? 1
                 self.isLoading = false
@@ -2093,7 +2223,7 @@ final class SyncEditViewModel: ObservableObject {
                 if totalRegions > 0 {
                     self.statusMessage = "Loaded \(payload.pages.count) page(s) with \(totalRegions) saved region(s)."
                 } else {
-                    self.statusMessage = "Drag rectangles on the page to mark Image regions or Exclude from OCR regions."
+                    self.statusMessage = "Drag rectangles on the page to mark Image, Ignore, or Heading regions."
                 }
             } catch {
                 self.isLoading = false
@@ -2156,6 +2286,7 @@ final class SyncEditViewModel: ObservableObject {
             self.destinationValidationError = ""
             let label = VaultPathResolver.displayLabel(for: storedValue, defaultVaultDir: vaultURL.path)
             self.statusMessage = "Destination folder updated to '\(label)'."
+            self.scheduleAutoSave(immediate: true)
         }
 
         if let anchorWindow {
@@ -2182,12 +2313,14 @@ final class SyncEditViewModel: ObservableObject {
     func resetNoteNameToDefault() {
         customNoteName = defaultNoteName
         statusMessage = "Reset output filename to default."
+        scheduleAutoSave(immediate: true)
     }
 
     func resetObsidianFolderToDefault() {
         customObsidianFolder = defaultObsidianFolder
         destinationValidationError = ""
         statusMessage = "Reset destination folder to default."
+        scheduleAutoSave(immediate: true)
     }
 
     func resetDestinationToDefault() {
@@ -2195,15 +2328,71 @@ final class SyncEditViewModel: ObservableObject {
         customObsidianFolder = defaultObsidianFolder
         destinationValidationError = ""
         statusMessage = "Reset filename and destination folder to defaults."
+        scheduleAutoSave(immediate: true)
+    }
+
+    func scheduleAutoSave(immediate: Bool = false) {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        guard !isLoading, !isCancelling, !editRegionsPath.isEmpty, !pages.isEmpty else {
+            return
+        }
+
+        if immediate {
+            _ = saveRegionsToDisk(isAutoSave: true)
+            return
+        }
+
+        autoSaveStatus = .saving
+        autoSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self, !self.isCancelling else {
+                return
+            }
+            _ = self.saveRegionsToDisk(isAutoSave: true)
+        }
+    }
+
+    @discardableResult
+    func saveAndFlush() -> Bool {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        return saveRegionsToDisk(isAutoSave: false)
+    }
+
+    func cancelSessionAndRestoreDiskState() {
+        isCancelling = true
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+
+        if !editRegionsPath.isEmpty {
+            let fileURL = URL(fileURLWithPath: editRegionsPath)
+            if initialDiskFileExisted, let snapshotData = initialDiskFileData {
+                try? FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? snapshotData.write(to: fileURL, options: [.atomic])
+            } else {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            CommandRunner.shared.fileListRefreshToken = UUID()
+        }
+        autoSaveStatus = .idle
     }
 
     func addRegion(onPage pageNumber: Int, box2D: [Int]) {
         guard let idx = pages.firstIndex(where: { $0.page_number == pageNumber }) else {
             return
         }
-        let item = SyncEditRegionItem(kind: activeTool, box_2d: box2D)
+        let item = SyncEditRegionItem(
+            kind: activeTool,
+            box_2d: box2D,
+            heading_level: activeTool == .heading ? activeHeadingLevel : nil
+        )
         pages[idx].regions.append(item)
         statusMessage = "Added \(activeTool.shortLabel) region on Page \(pageNumber)."
+        scheduleAutoSave(immediate: true)
     }
 
     func updateRegion(onPage pageNumber: Int, regionID: String, box2D: [Int]) {
@@ -2213,6 +2402,21 @@ final class SyncEditViewModel: ObservableObject {
             return
         }
         pages[pageIdx].regions[regIdx].box_2d = box2D
+        scheduleAutoSave(immediate: true)
+    }
+
+    func updateRegionHeadingLevel(onPage pageNumber: Int, regionID: String, level: Int) {
+        guard let pageIdx = pages.firstIndex(where: { $0.page_number == pageNumber }),
+              let regIdx = pages[pageIdx].regions.firstIndex(where: { $0.id == regionID }),
+              pages[pageIdx].regions[regIdx].kind == .heading
+        else {
+            return
+        }
+        let clamped = min(4, max(1, level))
+        pages[pageIdx].regions[regIdx].heading_level = clamped
+        activeHeadingLevel = clamped
+        statusMessage = "Updated heading level to H\(clamped)."
+        scheduleAutoSave(immediate: true)
     }
 
     func updateRegionCaption(onPage pageNumber: Int, regionID: String, caption: String) {
@@ -2223,12 +2427,14 @@ final class SyncEditViewModel: ObservableObject {
         }
         let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
         pages[pageIdx].regions[regIdx].caption = trimmed.isEmpty ? nil : trimmed
+        scheduleAutoSave(immediate: false)
     }
 
     func undoLastRegionOnCurrentPage() {
         guard let idx = currentPageIndex, !pages[idx].regions.isEmpty else { return }
         pages[idx].regions.removeLast()
         statusMessage = "Undid last region on Page \(pages[idx].page_number)."
+        scheduleAutoSave(immediate: true)
     }
 
     func removeRegion(onPage pageNumber: Int, regionID: String) {
@@ -2237,6 +2443,7 @@ final class SyncEditViewModel: ObservableObject {
         }
         pages[idx].regions.removeAll { $0.id == regionID }
         statusMessage = "Removed region."
+        scheduleAutoSave(immediate: true)
     }
 
     func clearCurrentPageRegions() {
@@ -2244,12 +2451,15 @@ final class SyncEditViewModel: ObservableObject {
         let pageNum = pages[idx].page_number
         pages[idx].regions.removeAll()
         statusMessage = "Cleared all regions on Page \(pageNum)."
+        scheduleAutoSave(immediate: true)
     }
 
     @discardableResult
-    func saveRegionsToDisk() -> Bool {
+    func saveRegionsToDisk(isAutoSave: Bool = false) -> Bool {
+        guard !isCancelling else { return false }
         guard !editRegionsPath.isEmpty else {
             errorMessage = "Edit regions path is missing."
+            autoSaveStatus = .error(errorMessage)
             return false
         }
 
@@ -2277,6 +2487,7 @@ final class SyncEditViewModel: ObservableObject {
             ) else {
                 destinationValidationError = "Destination folder must stay inside '\(configuredVaultName)'."
                 statusMessage = destinationValidationError
+                autoSaveStatus = .error(destinationValidationError)
                 return false
             }
             destinationValidationError = ""
@@ -2284,6 +2495,9 @@ final class SyncEditViewModel: ObservableObject {
         } else {
             destinationValidationError = "No Obsidian vault is configured in Settings."
             statusMessage = destinationValidationError
+            if !isAutoSave {
+                autoSaveStatus = .error(destinationValidationError)
+            }
             return false
         }
 
@@ -2308,10 +2522,12 @@ final class SyncEditViewModel: ObservableObject {
             try data.write(to: fileURL, options: [.atomic])
             let total = pages.reduce(0) { $0 + $1.regions.count }
             statusMessage = "Saved \(total) region(s). Unchanged pages keep these regions on future updates."
+            autoSaveStatus = .saved
             CommandRunner.shared.fileListRefreshToken = UUID()
             return true
         } catch {
             errorMessage = "Could not save regions: \(error.localizedDescription)"
+            autoSaveStatus = .error(errorMessage)
             return false
         }
     }
@@ -2357,7 +2573,8 @@ final class SyncEditWindowController: NSWindowController, NSWindowDelegate {
                     CommandRunner.shared.runSyncNow(
                         model: currentModel,
                         folderName: folderName,
-                        noteFilePath: notePath
+                        noteFilePath: notePath,
+                        skipStabilityWait: true
                     )
                 } else {
                     SettingsWindowController.shared.showSetup()
@@ -2375,8 +2592,19 @@ final class SyncEditWindowController: NSWindowController, NSWindowDelegate {
         let fileName = URL(fileURLWithPath: noteFilePath).lastPathComponent
         window?.title = "Sync Edit Mode — \(fileName)"
         viewModel.load(noteFilePath: noteFilePath, folderName: folderName)
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowLifecycleManager.shared.present(window)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidMiniaturize(window)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppWindowLifecycleManager.shared.windowDidDeminiaturize(window)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.makeFirstResponder(nil)
+        AppWindowLifecycleManager.shared.windowWillClose(window)
     }
 }

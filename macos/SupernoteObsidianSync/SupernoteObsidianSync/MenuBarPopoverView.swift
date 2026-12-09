@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import PDFKit
 import CryptoKit
 
@@ -25,12 +26,17 @@ enum MenuNoteFileScanner {
             return []
         }
 
+        let excludedChildPaths = FolderOverlapResolver.excludedChildSourcePaths(
+            for: notebook.source_dir,
+            allSourceDirs: model.notebooks.map(\.source_dir)
+        )
+
         let expandedPath = (rawPath as NSString).expandingTildeInPath
         let rootURL = URL(fileURLWithPath: expandedPath, isDirectory: true).resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: rootURL.path),
               let enumerator = FileManager.default.enumerator(
                   at: rootURL,
-                  includingPropertiesForKeys: [.isRegularFileKey],
+                  includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
                   options: [.skipsHiddenFiles]
               )
         else {
@@ -47,6 +53,14 @@ enum MenuNoteFileScanner {
         var seenTargetPaths = Set<String>()
 
         for case let fileURL as URL in enumerator {
+            let candidateResolvedPath = fileURL.resolvingSymlinksInPath().path
+            if FolderOverlapResolver.isPath(candidateResolvedPath, insideAny: excludedChildPaths) {
+                if (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
             let ext = fileURL.pathExtension.lowercased()
             let resolvedURL: URL
             let markPath: String?
@@ -701,24 +715,24 @@ enum MenuNoteFileScanner {
     }
 }
 
-// MARK: - Selection Helpers
+// MARK: - Tree Conformance & Session State
 
-private enum FolderSelectionState {
-    case none
-    case partial
-    case all
-
-    var systemImage: String {
-        switch self {
-        case .none: return "square"
-        case .partial: return "minus.square.fill"
-        case .all: return "checkmark.square.fill"
-        }
+extension NoteFileMenuItem: PopoverTreeFileRepresentable {
+    var isPending: Bool {
+        status != .synced
     }
+}
 
-    var isActive: Bool {
-        self != .none
-    }
+@MainActor
+final class PopoverSessionState: ObservableObject {
+    static let shared = PopoverSessionState()
+
+    @Published var expandedFolderIDs: Set<UUID> = []
+    @Published var expandedSubfolderIDs: Set<String> = []
+    @Published var showSyncedByFolderID: Set<UUID> = []
+    @Published var hasInitializedExpansion: Bool = false
+
+    private init() {}
 }
 
 private struct PopoverSurfaceBackground: View {
@@ -739,12 +753,10 @@ struct MenuBarPopoverView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = SettingsViewModel()
     @ObservedObject private var runner = CommandRunner.shared
+    @ObservedObject private var sessionState = PopoverSessionState.shared
 
     @State private var filesByFolderID: [UUID: [NoteFileMenuItem]] = [:]
-    @State private var expandedFolderIDs: Set<UUID> = []
-    @State private var showSyncedByFolderID: Set<UUID> = []
     @State private var selectedFilePaths: Set<String> = []
-    @State private var hasInitializedExpansion = false
 
     private var allPendingFiles: [NoteFileMenuItem] {
         model.notebooks.flatMap { notebook in
@@ -756,20 +768,34 @@ struct MenuBarPopoverView: View {
         allPendingFiles.filter { selectedFilePaths.contains($0.path) }
     }
 
+    private var popoverHeight: CGFloat {
+        model.notebooks.isEmpty ? 260 : 470
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             primaryActionSection
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             SettingsHairline()
             folderListSection
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             SettingsHairline()
             footerBar
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
         }
-        .frame(width: 376)
-        .background(PopoverSurfaceBackground())
+        .frame(width: 376, height: popoverHeight)
+        .background(
+            PopoverSurfaceBackground()
+                .ignoresSafeArea()
+        )
         .onAppear {
             model.reloadIfChanged()
-            refreshScannedFiles(initializeExpansion: !hasInitializedExpansion, clearSelection: false)
+            refreshScannedFiles(initializeExpansion: !sessionState.hasInitializedExpansion, clearSelection: false)
         }
         .onChange(of: runner.fileListRefreshToken) { _, _ in
             refreshScannedFiles(initializeExpansion: false, clearSelection: false)
@@ -821,8 +847,8 @@ struct MenuBarPopoverView: View {
             if expanded.isEmpty, let first = model.notebooks.first {
                 expanded.insert(first.id)
             }
-            expandedFolderIDs = expanded
-            hasInitializedExpansion = true
+            sessionState.expandedFolderIDs = expanded
+            sessionState.hasInitializedExpansion = true
         }
     }
 
@@ -908,7 +934,7 @@ struct MenuBarPopoverView: View {
         } else {
             Button {
                 dismissPopoverAndPerform {
-                    SettingsWindowController.shared.showSetup()
+                    OnboardingWizardWindowController.shared.show()
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1022,7 +1048,7 @@ struct MenuBarPopoverView: View {
             } else if !model.setupReady {
                 Button {
                     dismissPopoverAndPerform {
-                        SettingsWindowController.shared.showSetup()
+                        OnboardingWizardWindowController.shared.show()
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -1052,7 +1078,7 @@ struct MenuBarPopoverView: View {
                             CommandRunner.shared.runSyncSelectedFiles(model: currentModel, filePaths: paths)
                         } else {
                             dismissPopoverAndPerform {
-                                SettingsWindowController.shared.showSetup()
+                                OnboardingWizardWindowController.shared.show()
                             }
                         }
                     } label: {
@@ -1094,7 +1120,7 @@ struct MenuBarPopoverView: View {
                         CommandRunner.shared.runSyncNow(model: currentModel)
                     } else {
                         dismissPopoverAndPerform {
-                            SettingsWindowController.shared.showSetup()
+                            OnboardingWizardWindowController.shared.show()
                         }
                     }
                 } label: {
@@ -1171,25 +1197,21 @@ struct MenuBarPopoverView: View {
                 Text("No Supernote folders configured")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
-                Button("Open Settings…") {
+                Button("Open Setup…") {
                     dismissPopoverAndPerform {
-                        SettingsWindowController.shared.show()
+                        OnboardingWizardWindowController.shared.show()
                     }
                 }
                 .controlSize(.small)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, 14)
         } else {
-            ViewThatFits(in: .vertical) {
+            ScrollView(.vertical, showsIndicators: true) {
                 folderListBody
-                ScrollView(.vertical, showsIndicators: true) {
-                    folderListBody
-                }
-                .frame(height: 340)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(maxHeight: 340)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }
 
@@ -1209,52 +1231,31 @@ struct MenuBarPopoverView: View {
             ? "Unnamed Folder"
             : notebook.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = filesByFolderID[notebook.id] ?? []
-        let pendingFiles = files.filter { $0.status != .synced }
-        let syncedFiles = files.filter { $0.status == .synced }
-        let isExpanded = expandedFolderIDs.contains(notebook.id)
-        let showingSynced = showSyncedByFolderID.contains(notebook.id)
-
-        let selectedInFolderCount = pendingFiles.filter { selectedFilePaths.contains($0.path) }.count
-        let selectionState: FolderSelectionState = {
-            if pendingFiles.isEmpty || selectedInFolderCount == 0 {
-                return .none
-            }
-            return selectedInFolderCount == pendingFiles.count ? .all : .partial
-        }()
+        let tree = PopoverFolderTreeBuilder.build(notebookID: notebook.id, files: files)
+        let isExpanded = sessionState.expandedFolderIDs.contains(notebook.id)
+        let showingSynced = sessionState.showSyncedByFolderID.contains(notebook.id)
+        let includeSyncedInTree = showingSynced || tree.pendingCount == 0
+        let visibleSubfolders = tree.visibleSubfolders(includeSynced: includeSyncedInTree)
+        let visibleDirectFiles = tree.visibleDirectFiles(includeSynced: showingSynced)
+        let selectionState = tree.selectionState(selectedPaths: selectedFilePaths)
 
         VStack(alignment: .leading, spacing: 3) {
             PopoverFolderHeaderRow(
                 folderName: folderName,
-                pendingCount: pendingFiles.count,
-                totalCount: files.count,
+                pendingCount: tree.pendingCount,
+                totalCount: tree.totalCount,
                 isExpanded: isExpanded,
                 selectionState: selectionState,
-                hasPendingFiles: !pendingFiles.isEmpty,
+                hasPendingFiles: tree.pendingCount > 0,
                 isSyncDisabled: runner.isSyncing || runner.isRefreshingFiles || !model.setupReady,
                 onToggleSelectFolder: {
-                    let folderPendingPaths = pendingFiles.map(\.path)
-                    if selectionState == .all {
-                        for path in folderPendingPaths {
-                            selectedFilePaths.remove(path)
-                        }
-                    } else {
-                        for path in folderPendingPaths {
-                            selectedFilePaths.insert(path)
-                        }
-                        if !isExpanded {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                _ = expandedFolderIDs.insert(notebook.id)
-                            }
-                        }
-                    }
+                    selectedFilePaths = tree.toggledSelection(selectedPaths: selectedFilePaths)
                 },
                 onToggleExpand: {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        if isExpanded {
-                            expandedFolderIDs.remove(notebook.id)
-                        } else {
-                            expandedFolderIDs.insert(notebook.id)
-                        }
+                    if isExpanded {
+                        sessionState.expandedFolderIDs.remove(notebook.id)
+                    } else {
+                        sessionState.expandedFolderIDs.insert(notebook.id)
                     }
                 },
                 onSyncFolder: {
@@ -1263,7 +1264,7 @@ struct MenuBarPopoverView: View {
                         CommandRunner.shared.runSyncNow(model: currentModel, folderName: folderName)
                     } else {
                         dismissPopoverAndPerform {
-                            SettingsWindowController.shared.showSetup()
+                            OnboardingWizardWindowController.shared.show()
                         }
                     }
                 }
@@ -1271,29 +1272,51 @@ struct MenuBarPopoverView: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 2) {
-                    if files.isEmpty {
+                    if tree.totalCount == 0 {
                         Text("No notes found in folder")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                             .padding(.leading, 30)
                             .padding(.vertical, 5)
                     } else {
-                        ForEach(pendingFiles) { file in
-                            fileRow(file, folderName: folderName)
+                        ForEach(visibleSubfolders) { subfolder in
+                            PopoverSubfolderBranchView(
+                                node: subfolder,
+                                folderName: folderName,
+                                includeSynced: includeSyncedInTree,
+                                showSyncedWhenNoPending: tree.pendingCount == 0,
+                                isActionDisabled: runner.isSyncing || runner.isRefreshingFiles || !model.setupReady,
+                                selectedFilePaths: $selectedFilePaths,
+                                expandedSubfolderIDs: $sessionState.expandedSubfolderIDs,
+                                onSyncSubfolder: { targetPaths in
+                                    let currentModel = SettingsViewModel()
+                                    if currentModel.setupReady {
+                                        CommandRunner.shared.runSyncSelectedFiles(model: currentModel, filePaths: targetPaths)
+                                    } else {
+                                        dismissPopoverAndPerform {
+                                            OnboardingWizardWindowController.shared.show()
+                                        }
+                                    }
+                                },
+                                onSyncFile: { file in
+                                    syncSingleFile(file, folderName: folderName)
+                                },
+                                onEditRegions: { file in
+                                    openEditRegions(for: file, folderName: folderName)
+                                }
+                            )
                         }
 
-                        if pendingFiles.isEmpty {
-                            ForEach(syncedFiles) { file in
-                                fileRow(file, folderName: folderName)
-                            }
-                        } else if !syncedFiles.isEmpty {
+                        ForEach(visibleDirectFiles) { file in
+                            fileRow(file, folderName: folderName, depth: 0)
+                        }
+
+                        if tree.pendingCount > 0 && tree.syncedCount > 0 {
                             Button {
-                                withAnimation(.easeInOut(duration: 0.14)) {
-                                    if showingSynced {
-                                        showSyncedByFolderID.remove(notebook.id)
-                                    } else {
-                                        showSyncedByFolderID.insert(notebook.id)
-                                    }
+                                if showingSynced {
+                                    sessionState.showSyncedByFolderID.remove(notebook.id)
+                                } else {
+                                    sessionState.showSyncedByFolderID.insert(notebook.id)
                                 }
                             } label: {
                                 HStack(spacing: 4) {
@@ -1301,8 +1324,8 @@ struct MenuBarPopoverView: View {
                                         .font(.system(size: 9, weight: .semibold))
                                     Text(
                                         showingSynced
-                                            ? "Hide \(syncedFiles.count) synced"
-                                            : "Show \(syncedFiles.count) synced"
+                                            ? "Hide \(tree.syncedCount) synced"
+                                            : "Show \(tree.syncedCount) synced"
                                     )
                                     .font(.system(size: 11, weight: .medium))
                                 }
@@ -1311,12 +1334,6 @@ struct MenuBarPopoverView: View {
                                 .padding(.vertical, 4)
                             }
                             .buttonStyle(.plain)
-
-                            if showingSynced {
-                                ForEach(syncedFiles) { file in
-                                    fileRow(file, folderName: folderName)
-                                }
-                            }
                         }
                     }
                 }
@@ -1324,12 +1341,42 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func fileRow(_ file: NoteFileMenuItem, folderName: String) -> some View {
+    private func syncSingleFile(_ file: NoteFileMenuItem, folderName: String) {
+        let currentModel = SettingsViewModel()
+        if currentModel.setupReady {
+            CommandRunner.shared.runSyncNow(
+                model: currentModel,
+                folderName: folderName,
+                noteFilePath: file.path
+            )
+        } else {
+            dismissPopoverAndPerform {
+                OnboardingWizardWindowController.shared.show()
+            }
+        }
+    }
+
+    private func openEditRegions(for file: NoteFileMenuItem, folderName: String) {
+        let currentModel = SettingsViewModel()
+        dismissPopoverAndPerform {
+            if currentModel.setupReady {
+                SyncEditWindowController.shared.open(
+                    noteFilePath: file.path,
+                    folderName: folderName
+                )
+            } else {
+                OnboardingWizardWindowController.shared.show()
+            }
+        }
+    }
+
+    private func fileRow(_ file: NoteFileMenuItem, folderName: String, depth: Int = 0) -> some View {
         let isPending = file.status != .synced
         let isSelected = isPending && selectedFilePaths.contains(file.path)
 
         return PopoverFileRow(
             file: file,
+            depth: depth,
             isSelectable: isPending,
             isSelected: isSelected,
             isActionDisabled: runner.isSyncing || !model.setupReady,
@@ -1342,31 +1389,10 @@ struct MenuBarPopoverView: View {
                 }
             },
             onSyncFile: {
-                let currentModel = SettingsViewModel()
-                if currentModel.setupReady {
-                    CommandRunner.shared.runSyncNow(
-                        model: currentModel,
-                        folderName: folderName,
-                        noteFilePath: file.path
-                    )
-                } else {
-                    dismissPopoverAndPerform {
-                        SettingsWindowController.shared.showSetup()
-                    }
-                }
+                syncSingleFile(file, folderName: folderName)
             },
             onEditRegions: {
-                let currentModel = SettingsViewModel()
-                dismissPopoverAndPerform {
-                    if currentModel.setupReady {
-                        SyncEditWindowController.shared.open(
-                            noteFilePath: file.path,
-                            folderName: folderName
-                        )
-                    } else {
-                        SettingsWindowController.shared.showSetup()
-                    }
-                }
+                openEditRegions(for: file, folderName: folderName)
             }
         )
     }
@@ -1593,8 +1619,200 @@ private struct PopoverFolderHeaderRow: View {
     }
 }
 
+private struct PopoverSubfolderBranchView: View {
+    let node: PopoverSubfolderNode<NoteFileMenuItem>
+    let folderName: String
+    let includeSynced: Bool
+    let showSyncedWhenNoPending: Bool
+    let isActionDisabled: Bool
+    @Binding var selectedFilePaths: Set<String>
+    @Binding var expandedSubfolderIDs: Set<String>
+    let onSyncSubfolder: ([String]) -> Void
+    let onSyncFile: (NoteFileMenuItem) -> Void
+    let onEditRegions: (NoteFileMenuItem) -> Void
+
+    private var isExpanded: Bool {
+        expandedSubfolderIDs.contains(node.id)
+    }
+
+    private var selectionState: FolderSelectionState {
+        node.selectionState(selectedPaths: selectedFilePaths)
+    }
+
+    var body: some View {
+        let childSubfolders = node.visibleSubfolders(includeSynced: includeSynced)
+        let childFiles = node.visibleDirectFiles(
+            includeSynced: includeSynced,
+            showSyncedWhenNoPending: showSyncedWhenNoPending
+        )
+
+        VStack(alignment: .leading, spacing: 2) {
+            PopoverSubfolderHeaderRow(
+                subfolderName: node.name,
+                depth: node.depth,
+                pendingCount: node.pendingCount,
+                totalCount: node.totalCount,
+                isExpanded: isExpanded,
+                selectionState: selectionState,
+                hasPendingFiles: node.pendingCount > 0,
+                isSyncDisabled: isActionDisabled,
+                onToggleSelectSubfolder: {
+                    selectedFilePaths = node.toggledSelection(selectedPaths: selectedFilePaths)
+                },
+                onToggleExpand: {
+                    if isExpanded {
+                        expandedSubfolderIDs.remove(node.id)
+                    } else {
+                        expandedSubfolderIDs.insert(node.id)
+                    }
+                },
+                onSyncSubfolder: {
+                    let targetPaths = node.pendingCount > 0
+                        ? node.allPendingFiles.map(\.path)
+                        : node.allFiles.map(\.path)
+                    if !targetPaths.isEmpty {
+                        onSyncSubfolder(targetPaths)
+                    }
+                }
+            )
+
+            if isExpanded {
+                ForEach(childSubfolders) { child in
+                    PopoverSubfolderBranchView(
+                        node: child,
+                        folderName: folderName,
+                        includeSynced: includeSynced,
+                        showSyncedWhenNoPending: showSyncedWhenNoPending,
+                        isActionDisabled: isActionDisabled,
+                        selectedFilePaths: $selectedFilePaths,
+                        expandedSubfolderIDs: $expandedSubfolderIDs,
+                        onSyncSubfolder: onSyncSubfolder,
+                        onSyncFile: onSyncFile,
+                        onEditRegions: onEditRegions
+                    )
+                }
+
+                ForEach(childFiles) { file in
+                    let isPending = file.isPending
+                    let isSelected = isPending && selectedFilePaths.contains(file.path)
+                    PopoverFileRow(
+                        file: file,
+                        depth: node.depth,
+                        isSelectable: isPending,
+                        isSelected: isSelected,
+                        isActionDisabled: isActionDisabled,
+                        onToggleSelect: {
+                            guard isPending else { return }
+                            if selectedFilePaths.contains(file.path) {
+                                selectedFilePaths.remove(file.path)
+                            } else {
+                                selectedFilePaths.insert(file.path)
+                            }
+                        },
+                        onSyncFile: { onSyncFile(file) },
+                        onEditRegions: { onEditRegions(file) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private struct PopoverSubfolderHeaderRow: View {
+    let subfolderName: String
+    let depth: Int
+    let pendingCount: Int
+    let totalCount: Int
+    let isExpanded: Bool
+    let selectionState: FolderSelectionState
+    let hasPendingFiles: Bool
+    let isSyncDisabled: Bool
+    let onToggleSelectSubfolder: () -> Void
+    let onToggleExpand: () -> Void
+    let onSyncSubfolder: () -> Void
+
+    @State private var isHovered = false
+
+    private var leadingIndent: CGFloat {
+        let clampedDepth = max(1, min(depth, 3))
+        return 24 + CGFloat(clampedDepth - 1) * 13
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if hasPendingFiles {
+                Button(action: onToggleSelectSubfolder) {
+                    Image(systemName: selectionState.systemImage)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(selectionState.isActive ? Color.accentColor : Color.secondary)
+                        .frame(width: 15, height: 15)
+                }
+                .buttonStyle(.plain)
+                .help(selectionState == .all ? "Deselect all in \(subfolderName)" : "Select all pending in \(subfolderName)")
+            } else {
+                Spacer()
+                    .frame(width: 15, height: 15)
+            }
+
+            Button(action: onToggleExpand) {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 11)
+
+                    Image(systemName: isExpanded ? "folder.fill" : "folder")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+
+                    Text(subfolderName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(pendingCount > 0 ? .primary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isHovered && !isSyncDisabled && totalCount > 0 {
+                PopoverActionIconButton(
+                    systemName: "arrow.triangle.2.circlepath",
+                    helpText: "Sync \(subfolderName)",
+                    action: onSyncSubfolder
+                )
+            }
+
+            if pendingCount > 0 {
+                PopoverNeutralPill {
+                    Text("\(pendingCount)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                }
+            } else if totalCount > 0 {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+            }
+        }
+        .padding(.leading, leadingIndent)
+        .padding(.trailing, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
+        )
+        .onHover { isHovered = $0 }
+    }
+}
+
 private struct PopoverFileRow: View {
     let file: NoteFileMenuItem
+    var depth: Int = 0
     let isSelectable: Bool
     let isSelected: Bool
     let isActionDisabled: Bool
@@ -1649,7 +1867,7 @@ private struct PopoverFileRow: View {
                         .padding(.top, 1)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(file.relativeLabel)
+                        Text(file.fileName)
                             .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                             .foregroundStyle(file.status == .synced ? .secondary : .primary)
                             .lineLimit(1)
@@ -1702,7 +1920,7 @@ private struct PopoverFileRow: View {
                 .help(file.syncEditMenuLabel)
             }
         }
-        .padding(.leading, 26)
+        .padding(.leading, 26 + CGFloat(min(max(depth, 0), 3)) * 13)
         .padding(.trailing, 10)
         .padding(.vertical, 6)
         .background(

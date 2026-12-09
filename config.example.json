@@ -19,14 +19,24 @@
   "hybrid_marker_command": "marker_single",
   "annotated_pdf_pages_mode": "annotated_only",
   "annotated_pdf_color_mode": "color",
-  "task_marker": "#",
-  "task_tag": "#task",
   "custom_ocr_instructions": [
     {
-      "id": "task-conversion",
-      "name": "Task Conversion",
-      "enabled": true,
-      "instruction": "If a handwritten line starts with '#', convert it into an Obsidian task checkbox line: '- [ ] #task <text>' (preserving the original task text)."
+      "id": "example-meeting-action-items",
+      "name": "Meeting & Action Items",
+      "enabled": false,
+      "instruction": "Organize handwritten meeting notes into clean sections (topics, key decisions, and follow-ups). Convert clearly marked to-dos, checkboxes, or explicit action items into Markdown task items ('- [ ] ...') while keeping owner names and dates intact. Do not invent tasks or change factual content."
+    },
+    {
+      "id": "example-study-lecture-notes",
+      "name": "Study & Lecture Notes",
+      "enabled": false,
+      "instruction": "Structure lecture and study notes clearly with concise bullet lists and sub-bullets. Highlight explicit definitions and key terms in **bold**, and preserve technical terms, formulas, symbols, and original language terminology verbatim."
+    },
+    {
+      "id": "example-light-cleanup",
+      "name": "Light Cleanup",
+      "enabled": false,
+      "instruction": "Fix only obvious handwriting spelling mistakes, broken word wraps, and unambiguous abbreviations so the Markdown reads cleanly. Preserve the original language, meaning, structure, and tone without adding explanations or new content."
     }
   ],
   "notebooks": [

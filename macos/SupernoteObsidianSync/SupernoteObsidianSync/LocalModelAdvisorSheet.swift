@@ -27,7 +27,7 @@ struct LocalModelAdvisorSheet: View {
 
                     if hardware.recommendedTier == .ram8GB {
                         SettingsInlineBanner(
-                            message: "On 8 GB Macs, running 'Local Ollama + Visuals' (Marker + VLM sequentially) can still cause heavy memory swapping. 'Local Ollama' with Sync Edit Regions or a Cloud VLM is more stable.",
+                            message: "On 8 GB Macs, running 'Local Ollama + Marker (Auto Layout · Experimental)' sequentially can cause heavy memory swapping. 'Local Ollama (Manual Layout)' with Sync Edit Studio or a Cloud VLM is more stable.",
                             tone: .warning
                         )
                     }

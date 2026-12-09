@@ -97,7 +97,7 @@ def test_qwen3_vl_uses_chat_endpoint_with_think_false_and_strips_think_blocks(
             {
                 "message": {
                     "role": "assistant",
-                    "content": "<think>internal reasoning</think>\n\n# Titel\n\nHallo Welt",
+                    "content": "<think>internal reasoning</think>\n\n## Titel\n\nHallo Welt",
                 },
                 "prompt_eval_count": 1420,
                 "eval_count": 87,
@@ -121,7 +121,7 @@ def test_qwen3_vl_uses_chat_endpoint_with_think_false_and_strips_think_blocks(
     assert payload["options"]["repeat_penalty"] == 1.08
     assert payload["messages"][0]["content"] == module.QWEN3_VL_OCR_PROMPT
     assert len(payload["messages"][0]["images"]) == 1
-    assert result == {1: "# Titel\n\nHallo Welt"}
+    assert result == {1: "## Titel\n\nHallo Welt"}
 
     output = capsys.readouterr().out
     assert "prompt_eval_count=1420" in output
@@ -584,7 +584,7 @@ def test_qwen35_9b_defaults_use_chat_think_false_and_16384_ctx(
         return FakeHTTPResponse(
             200,
             {
-                "message": {"role": "assistant", "content": "# Notizen\n\n- Pfeile"},
+                "message": {"role": "assistant", "content": "## Notizen\n\n- Pfeile"},
                 "done_reason": "stop",
             },
         )
@@ -599,7 +599,7 @@ def test_qwen35_9b_defaults_use_chat_think_false_and_16384_ctx(
     assert payload["think"] is False
     assert payload["options"]["num_ctx"] == 16384
     assert payload["messages"][0]["content"] == module.QWEN3_VL_OCR_PROMPT
-    assert result == {1: "# Notizen\n\n- Pfeile"}
+    assert result == {1: "## Notizen\n\n- Pfeile"}
 
 
 def test_detect_ocr_repetition_loop_heuristics(load_sync_module) -> None:
@@ -662,7 +662,7 @@ def test_repetition_loop_unloads_primary_and_retries_with_gemma4_fallback(
             {
                 "message": {
                     "role": "assistant",
-                    "content": "# Saubere Transkription\n\nAlles lesbar.",
+                    "content": "## Saubere Transkription\n\nAlles lesbar.",
                 },
                 "done_reason": "stop",
             },
@@ -671,7 +671,7 @@ def test_repetition_loop_unloads_primary_and_retries_with_gemma4_fallback(
     monkeypatch.setattr(module.requests, "post", fake_post)
     result = module.ollama_ocr_selected_pdf_pages(pdf_file, [1])
 
-    assert result == {1: "# Saubere Transkription\n\nAlles lesbar."}
+    assert result == {1: "## Saubere Transkription\n\nAlles lesbar."}
     assert events == [
         ("ocr", "qwen3.5:9b", False),
         ("unload", "qwen3.5:9b", None),

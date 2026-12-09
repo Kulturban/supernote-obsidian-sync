@@ -1,6 +1,8 @@
 import argparse
 import base64
+import difflib
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -24,10 +26,12 @@ from dotenv import load_dotenv
 # SETTINGS PATHS
 # ------------------------------------------------------------
 
-APP_VERSION = "0.15.0"
+APP_VERSION = "0.16.0"
 
 
 def get_cli_version() -> str:
+    if APP_VERSION:
+        return APP_VERSION
     try:
         from importlib.metadata import version as pkg_version
 
@@ -36,7 +40,7 @@ def get_cli_version() -> str:
             return resolved
     except Exception:
         pass
-    return APP_VERSION
+    return "0.16.0"
 
 
 APP_SUPPORT_DIR = (
@@ -284,6 +288,23 @@ OPEN_REQUIRES_OBSIDIAN_RUNNING = bool(config.get("open_requires_obsidian_running
 CUSTOM_OCR_INSTRUCTION = str(config.get("custom_ocr_instruction", "")).strip()
 
 
+LEGACY_DEFAULT_TASK_CONVERSION_INSTRUCTION = (
+    "If a handwritten line starts with '#', convert it into an Obsidian task checkbox line: "
+    "'- [ ] #task <text>' (preserving the original task text)."
+)
+
+
+def is_unmodified_legacy_task_conversion_item(item: dict) -> bool:
+    item_id = str(item.get("id", "")).strip().lower()
+    name = str(item.get("name", "")).strip().lower()
+    if item_id != "task-conversion" and name != "task conversion":
+        return False
+
+    normalized_instruction = re.sub(r"\s+", " ", str(item.get("instruction", "")).strip()).lower()
+    normalized_legacy = re.sub(r"\s+", " ", LEGACY_DEFAULT_TASK_CONVERSION_INSTRUCTION).lower()
+    return normalized_instruction in ("", normalized_legacy)
+
+
 def normalize_custom_ocr_instructions(raw_config: dict) -> list[dict]:
     raw_items = raw_config.get("custom_ocr_instructions")
     if not isinstance(raw_items, list):
@@ -292,6 +313,8 @@ def normalize_custom_ocr_instructions(raw_config: dict) -> list[dict]:
     normalized: list[dict] = []
     for index, item in enumerate(raw_items, start=1):
         if not isinstance(item, dict):
+            continue
+        if is_unmodified_legacy_task_conversion_item(item):
             continue
         instruction = str(item.get("instruction", "")).strip()
         name = str(item.get("name", "")).strip() or f"Instruction {index}"
@@ -339,21 +362,6 @@ def compose_custom_ocr_instruction(
         parts.append(legacy)
 
     return "\n".join(parts).strip()
-
-
-def should_run_hash_task_conversion() -> bool:
-    """
-    Run deterministic hash-line task conversion unless the user explicitly
-    disabled the 'Task Conversion' instruction tab.
-    """
-    for item in CUSTOM_OCR_INSTRUCTIONS:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("id", "")).strip().lower()
-        name = str(item.get("name", "")).strip().lower()
-        if item_id == "task-conversion" or name == "task conversion":
-            return bool(item.get("enabled", True))
-    return True
 
 
 OCR_PROVIDER = str(config.get("ocr_provider", "mistral")).strip().lower() or "mistral"
@@ -430,6 +438,11 @@ LOCAL_OLLAMA_SPLIT_TALL_PAGES = bool(config.get("local_ollama_split_tall_pages",
 LOCAL_OLLAMA_SPLIT_HEIGHT_PX = positive_int_or_default(
     config.get("local_ollama_split_height_px"), 1150
 )
+try:
+    _parsed_split_aspect = float(config.get("local_ollama_split_min_aspect_ratio", 1.8))
+    LOCAL_OLLAMA_SPLIT_MIN_ASPECT_RATIO = _parsed_split_aspect if _parsed_split_aspect > 0 else 1.8
+except (TypeError, ValueError):
+    LOCAL_OLLAMA_SPLIT_MIN_ASPECT_RATIO = 1.8
 _BATCH_OLLAMA_UNLOAD_DEFERRED = False
 _BATCH_OLLAMA_USED = False
 HYBRID_MARKER_COMMAND = (
@@ -721,6 +734,23 @@ def is_file_stable(path: Path, wait_seconds: int, max_attempts: int = 5) -> bool
     if any(snap is None for snap in previous):
         return False
 
+    if wait_seconds <= 0:
+        return True
+
+    now = time.time()
+    all_settled = True
+    for t in targets:
+        try:
+            mtime = t.stat().st_mtime
+        except OSError:
+            return False
+        age = now - mtime
+        if age < 0 or age < wait_seconds:
+            all_settled = False
+            break
+    if all_settled:
+        return True
+
     attempts = max(1, int(max_attempts))
     for _ in range(attempts):
         time.sleep(max(0, wait_seconds))
@@ -807,12 +837,39 @@ def sanitize_note_filename_stem(raw_name: str) -> str:
     return cleaned
 
 
+def _is_note_inside_source_dir(note_file: Path, source_dir: Path | None = None) -> bool:
+    target_source = source_dir if source_dir is not None else SOURCE_DIR
+    if not str(target_source or "").strip():
+        return False
+    try:
+        source_resolved = target_source.expanduser().resolve()
+        note_resolved = note_file.expanduser().resolve()
+    except OSError:
+        return False
+    return is_path_inside(note_resolved, source_resolved)
+
+
+def _relative_source_subfolder(note_file: Path, source_dir: Path | None = None) -> Path | None:
+    target_source = source_dir if source_dir is not None else SOURCE_DIR
+    if not str(target_source or "").strip():
+        return None
+    try:
+        source_resolved = target_source.expanduser().resolve()
+        parent_resolved = note_file.expanduser().resolve().parent
+        rel = parent_resolved.relative_to(source_resolved)
+    except (OSError, ValueError):
+        return None
+    if rel == Path(".") or not rel.parts or ".." in rel.parts:
+        return None
+    return rel
+
+
 def default_safe_name(note_file: Path) -> str:
     target = resolve_annotated_pdf_pair(note_file)[0] if is_annotated_pdf_source(note_file) else note_file
     folder_name = target.parent.name
     file_name = target.stem
 
-    if folder_name == SOURCE_DIR.name:
+    if _is_note_inside_source_dir(target) or folder_name == SOURCE_DIR.name:
         name = file_name
     else:
         name = f"{folder_name} - {file_name}"
@@ -881,11 +938,25 @@ def _clean_custom_obsidian_folder(note_file: Path) -> str | None:
     return _resolve_custom_folder_within_vault(raw_value, notebook_vault)
 
 
+def resolve_default_note_obsidian_dir(note_file: Path) -> Path:
+    rel_sub = _relative_source_subfolder(note_file)
+    if rel_sub is not None:
+        return OBSIDIAN_NOTE_DIR / rel_sub
+    return OBSIDIAN_NOTE_DIR
+
+
 def resolve_note_obsidian_folder_rel(note_file: Path) -> str:
     custom = _clean_custom_obsidian_folder(note_file)
     if custom is not None:
         return custom
-    return str(ACTIVE_NOTEBOOK.get("obsidian_note_folder", "")).strip()
+    base_folder = str(ACTIVE_NOTEBOOK.get("obsidian_note_folder", "")).strip()
+    rel_sub = _relative_source_subfolder(note_file)
+    if rel_sub is None:
+        return base_folder
+    rel_posix = rel_sub.as_posix()
+    if not base_folder or base_folder == ".":
+        return rel_posix
+    return f"{base_folder.rstrip('/')}/{rel_posix}"
 
 
 def resolve_note_obsidian_dir(note_file: Path) -> Path:
@@ -893,30 +964,38 @@ def resolve_note_obsidian_dir(note_file: Path) -> Path:
     if custom is not None:
         notebook_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
         return resolve_obsidian_target_dir(custom, notebook_vault)
-    return OBSIDIAN_NOTE_DIR
+    return resolve_default_note_obsidian_dir(note_file)
 
 
 def resolve_note_attachment_targets(note_file: Path, name: str) -> tuple[Path, str]:
+    rel_sub = _relative_source_subfolder(note_file)
+    rel_name_path = (rel_sub / name) if rel_sub is not None else Path(name)
+    rel_name_posix = rel_name_path.as_posix()
+
     custom = _clean_custom_obsidian_folder(note_file)
     if custom is None:
         obsidian_image_folder = (
-            f"{ACTIVE_ATTACHMENT_FOLDER}/{name}" if ACTIVE_ATTACHMENT_FOLDER else name
+            f"{ACTIVE_ATTACHMENT_FOLDER}/{rel_name_posix}"
+            if ACTIVE_ATTACHMENT_FOLDER
+            else rel_name_posix
         )
-        return PDF_DIR / name, obsidian_image_folder
+        return PDF_DIR / rel_name_path, obsidian_image_folder
 
     note_dir = resolve_note_obsidian_dir(note_file)
     override_vault = resolve_vault_root_for_dir(note_dir, VAULT_DIR)
     notebook_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
     if override_vault == notebook_vault:
         obsidian_image_folder = (
-            f"{ACTIVE_ATTACHMENT_FOLDER}/{name}" if ACTIVE_ATTACHMENT_FOLDER else name
+            f"{ACTIVE_ATTACHMENT_FOLDER}/{rel_name_posix}"
+            if ACTIVE_ATTACHMENT_FOLDER
+            else rel_name_posix
         )
-        return PDF_DIR / name, obsidian_image_folder
+        return PDF_DIR / rel_name_path, obsidian_image_folder
 
     raw_attachment_folder = str(ACTIVE_NOTEBOOK.get("attachment_folder", "")).strip()
     att_base_dir, att_rel = resolve_attachment_dir_and_rel(raw_attachment_folder, override_vault)
-    note_attachment_dir = att_base_dir / name
-    obsidian_image_folder = f"{att_rel}/{name}" if att_rel else name
+    note_attachment_dir = att_base_dir / rel_name_path
+    obsidian_image_folder = f"{att_rel}/{rel_name_posix}" if att_rel else rel_name_posix
     return note_attachment_dir, obsidian_image_folder
 
 
@@ -1183,7 +1262,6 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
     if selected_provider == "mistral":
         fingerprint_data["mistral"] = {
             "model": "mistral-ocr-latest",
-            "hash_task_conversion": should_run_hash_task_conversion(),
         }
     elif selected_provider in CLOUD_VLM_OCR_PROVIDERS:
         fingerprint_data["cloud_vlm"] = {
@@ -1221,7 +1299,7 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
             "pipeline_version": LOCAL_OLLAMA_PIPELINE_VERSION,
             "skip_blank_pages": LOCAL_OLLAMA_SKIP_BLANK_PAGES,
             "qwen3_vl_chat_nothink": is_modern_ollama_vlm_model(LOCAL_OLLAMA_MODEL),
-            "prompt": resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL),
+            "prompt": resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL, include_visual_placeholders=True),
             "marker_command": HYBRID_MARKER_COMMAND,
             "marker_low_memory_profile": {
                 "disable_multiprocessing": HYBRID_MARKER_DISABLE_MULTIPROCESSING,
@@ -1234,7 +1312,7 @@ def ocr_settings_fingerprint(provider: str | None = None) -> str:
                 "disable_tqdm": HYBRID_MARKER_DISABLE_TQDM,
             },
             "table_conversion": "forgiving-html-v1",
-            "visual_placement": "marker-order-v2",
+            "visual_placement": "placeholder-and-marker-order-v3",
             "qwen_visual_fallback": should_run_qwen_visual_fallback(),
             "rendering": {
                 "dpi": 200,
@@ -1553,6 +1631,483 @@ def compute_note_page_fingerprints(note_file: Path | None) -> list[str]:
         return []
 
 
+_SN_BASE_PAGE_WIDTH = 1404
+_SN_BASE_PAGE_HEIGHT = 1872
+_SN_A5X2_PAGE_WIDTH = 1920
+_SN_A5X2_PAGE_HEIGHT = 2560
+_SN_ORIENTATION_HORIZONTAL = "1090"
+
+_SN_TITLE_STYLE_TO_LEVEL: dict[str, int] = {
+    "1000254": 1,
+    "1224254": 2,
+    "1254000": 3,
+    "1254254": 4,
+}
+
+
+def _parse_sn_rect_4(raw_value: str) -> tuple[int, int, int, int] | None:
+    cleaned = str(raw_value or "").strip()
+    if not cleaned:
+        return None
+    parts = [part.strip() for part in cleaned.split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        left, top, width, height = (int(part) for part in parts)
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return left, top, width, height
+
+
+def extract_note_native_headings(note_file: Path | None) -> dict[int, list[dict]]:
+    """
+    Extract native Supernote Title/Heading metadata (`TITLE_*` blocks) per 1-based page
+    directly from a `.note` file without loading page bitmaps.
+
+    Returns `{page_number: [{"level": int, "markdown_level": int, "markdown_prefix": str,
+    "box_2d": [ymin, xmin, ymax, xmax], "top_pct": float, "style": str}]}` sorted top-to-bottom.
+    """
+    if note_file is None or note_file.suffix.lower() != ".note" or not note_file.is_file():
+        return {}
+
+    try:
+        file_size = note_file.stat().st_size
+        if file_size < 8:
+            return {}
+
+        with note_file.open("rb") as fobj:
+            fobj.seek(file_size - 4, os.SEEK_SET)
+            footer_addr_bytes = fobj.read(4)
+            if len(footer_addr_bytes) != 4:
+                return {}
+            footer_address = int.from_bytes(footer_addr_bytes, "little")
+            footer = _parse_sn_metadata_block(fobj, footer_address, file_size)
+            if not footer:
+                return {}
+
+            title_keys = [
+                key
+                for key in footer.keys()
+                if key.startswith("TITLE_") and len(key) >= 10 and key[6:10].isdigit()
+            ]
+            if not title_keys:
+                return {}
+
+            base_w, base_h = _SN_BASE_PAGE_WIDTH, _SN_BASE_PAGE_HEIGHT
+            header_address = _parse_sn_int(footer.get("FILE_FEATURE"))
+            if header_address > 0:
+                header_meta = _parse_sn_metadata_block(fobj, header_address, file_size)
+                if _first_sn_param(header_meta, "APPLY_EQUIPMENT") == "N5":
+                    base_w, base_h = _SN_A5X2_PAGE_WIDTH, _SN_A5X2_PAGE_HEIGHT
+
+            numbered_page_keys: list[tuple[int, str]] = []
+            for key in footer.keys():
+                if key.startswith("PAGE") and len(key) > 4 and key[4:].isdigit():
+                    numbered_page_keys.append((int(key[4:]), key))
+
+            page_addresses: list[int] = []
+            if numbered_page_keys:
+                for _, key in sorted(numbered_page_keys, key=lambda item: item[0]):
+                    addr = _parse_sn_int(footer.get(key))
+                    if addr > 0:
+                        page_addresses.append(addr)
+            elif "PAGE" in footer:
+                raw_pages = footer["PAGE"]
+                items = raw_pages if isinstance(raw_pages, list) else [raw_pages]
+                for item in items:
+                    addr = _parse_sn_int(item)
+                    if addr > 0:
+                        page_addresses.append(addr)
+
+            total_pages = len(page_addresses)
+            page_orientations: dict[int, str] = {}
+            for page_idx, page_addr in enumerate(page_addresses, start=1):
+                page_meta = _parse_sn_metadata_block(fobj, page_addr, file_size)
+                if page_meta:
+                    page_orientations[page_idx] = _first_sn_param(page_meta, "ORIENTATION")
+
+            headings_by_page: dict[int, list[dict]] = {}
+            for key in title_keys:
+                page_number = int(key[6:10])
+                if page_number < 1 or (total_pages > 0 and page_number > total_pages):
+                    continue
+
+                raw_addresses = footer.get(key)
+                addr_items = raw_addresses if isinstance(raw_addresses, list) else [raw_addresses]
+                is_horizontal = page_orientations.get(page_number) == _SN_ORIENTATION_HORIZONTAL
+                display_w, display_h = (base_h, base_w) if is_horizontal else (base_w, base_h)
+
+                for raw_addr in addr_items:
+                    title_addr = _parse_sn_int(raw_addr)
+                    if title_addr <= 0:
+                        continue
+                    title_meta = _parse_sn_metadata_block(fobj, title_addr, file_size)
+                    if not title_meta:
+                        continue
+
+                    raw_titlerect = _first_sn_param(title_meta, "TITLERECT")
+                    raw_titlerectori = _first_sn_param(title_meta, "TITLERECTORI")
+                    parsed_rect = _parse_sn_rect_4(raw_titlerect)
+                    used_ori_fallback = False
+                    if parsed_rect is None:
+                        parsed_rect = _parse_sn_rect_4(raw_titlerectori)
+                        used_ori_fallback = parsed_rect is not None
+                    if parsed_rect is None:
+                        continue
+
+                    left, top, width, height = parsed_rect
+                    if (
+                        is_horizontal
+                        and used_ori_fallback
+                        and (top + height > display_h)
+                        and (left + width <= base_w)
+                        and (top + height <= base_h)
+                    ):
+                        # Rotate portrait-origin TITLERECTORI 90deg CCW onto horizontal canvas
+                        left, top, width, height = (
+                            top,
+                            max(0, base_w - (left + width)),
+                            height,
+                            width,
+                        )
+
+                    xmin = max(0, min(1000, int(round((left / float(display_w)) * 1000.0))))
+                    ymin = max(0, min(1000, int(round((top / float(display_h)) * 1000.0))))
+                    xmax = max(
+                        xmin + 1 if xmin < 1000 else 1000,
+                        min(1000, int(round(((left + width) / float(display_w)) * 1000.0))),
+                    )
+                    ymax = max(
+                        ymin + 1 if ymin < 1000 else 1000,
+                        min(1000, int(round(((top + height) / float(display_h)) * 1000.0))),
+                    )
+
+                    level: int | None = None
+                    raw_level = _first_sn_param(title_meta, "TITLELEVEL").strip()
+                    if raw_level.isdigit():
+                        parsed_level = int(raw_level)
+                        if 1 <= parsed_level <= 4:
+                            level = parsed_level
+
+                    style_code = _first_sn_param(title_meta, "TITLESTYLE").strip()
+                    if level is None:
+                        if style_code in _SN_TITLE_STYLE_TO_LEVEL:
+                            level = _SN_TITLE_STYLE_TO_LEVEL[style_code]
+                        elif style_code.isdigit() and 1 <= int(style_code) <= 4:
+                            level = int(style_code)
+                        else:
+                            level = 1
+
+                    # Map Supernote Title levels 1..4 1:1 to Markdown H1..H4 (#..####)
+                    markdown_level = level
+                    markdown_prefix = "#" * markdown_level
+                    headings_by_page.setdefault(page_number, []).append(
+                        {
+                            "level": level,
+                            "markdown_level": markdown_level,
+                            "markdown_prefix": markdown_prefix,
+                            "box_2d": [ymin, xmin, ymax, xmax],
+                            "top_pct": round(ymin / 10.0, 1),
+                            "style": style_code,
+                        }
+                    )
+
+            for page_number, items in headings_by_page.items():
+                items.sort(key=lambda item: (item["box_2d"][0], item["box_2d"][1]))
+
+            return headings_by_page
+    except Exception:
+        return {}
+
+
+def append_native_heading_hints_to_prompt(
+    prompt: str,
+    page_headings: list[dict] | None,
+) -> str:
+    """
+    Append explicit heading position & level hints (from Supernote native `.note`
+    Title metadata and/or Sync Edit Studio H1-H4 regions) to an OCR prompt.
+    """
+    if not page_headings:
+        return prompt
+
+    hint_lines = [
+        "",
+        "Explicit Heading Regions for this page:",
+        "Only the regions listed below are headings on this page.",
+        "Transcribe the handwritten text inside each region on its own line using the exact Markdown heading prefix shown below (do NOT wrap headings in **bold**, and never duplicate the # prefix such as `### ### Title`):",
+    ]
+    for index, heading in enumerate(page_headings, start=1):
+        prefix = str(heading.get("markdown_prefix") or "##")
+        prompt_prefix = "#1" if prefix == "#" else prefix
+        top_pct = float(heading.get("top_pct", 0.0))
+        box = heading.get("box_2d") or [0, 0, 0, 0]
+        hint_lines.append(
+            f"- Heading {index}: prefix `{prompt_prefix}` at ~{top_pct:.0f}% from top (normalized box [ymin, xmin, ymax, xmax] = {box})"
+        )
+    return prompt + "\n" + "\n".join(hint_lines)
+
+
+_ATX_HEADING_LINE_PATTERN = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*$")
+_ATX_MULTI_HASH_LINE_PATTERN = re.compile(r"^(#{2,6})[ \t]+(.+?)\s*$")
+_SHORTHAND_HEADING_LINE_RE = re.compile(r"^[ \t]*#([1-4])[ \t]+(.+?)\s*$")
+_SINGLE_HASH_TAG_LINE_RE = re.compile(r"^([ \t]*)#[ \t]+([^\d#\s][^\s]*)(.*)$")
+_ATX_H1_LINE_PATTERN = re.compile(r"^#[ \t]+\S")
+_ATX_LEADING_HASHES_PATTERN = re.compile(r"^#{1,6}[ \t]+")
+_ATX_TRAILING_HASHES_PATTERN = re.compile(r"\s+#+\s*$")
+_BULLET_LIST_BODY_PATTERN = re.compile(r"^[-*][ \t]+\S")
+_CHECKBOX_BODY_PATTERN = re.compile(
+    r"^(?:(?:[-*•]|\d+[.)])[ \t]+)?(?:[☐□▢☑☒✓✔✅](?:[ \t]*\S|$)|\[[ xX]\][ \t]+\S)"
+)
+_FENCE_LINE_PATTERN = re.compile(r"^\s*(?:```|~~~)")
+
+_UNICODE_UNCHECKED_LINE_RE = re.compile(
+    r"^([ \t]*)(?:(?:[-*•]|\d+[.)])[ \t]+)?[☐□▢][ \t]*(\S.*)?\s*$"
+)
+_UNICODE_CHECKED_LINE_RE = re.compile(
+    r"^([ \t]*)(?:(?:[-*•]|\d+[.)])[ \t]+)?[☑☒✓✔✅][ \t]*(\S.*)?\s*$"
+)
+_NUMBERED_MD_CHECKBOX_LINE_RE = re.compile(
+    r"^([ \t]*)\d+[.)][ \t]+(?:[-*•][ \t]+)?\[([ xX])\][ \t]+(.+?)\s*$"
+)
+_BRACKET_CHECKBOX_LINE_RE = re.compile(r"^([ \t]*)\[([ xX])\][ \t]+(.+?)\s*$")
+
+
+def _page_has_h1_heading(markdown_text: str) -> bool:
+    if not markdown_text:
+        return False
+    in_fence = False
+    for line in markdown_text.splitlines():
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _ATX_H1_LINE_PATTERN.match(line):
+            return True
+    return False
+
+
+def normalize_page_headings(
+    markdown_text: str,
+    convert_single_hash_to_tag: bool = True,
+) -> str:
+    """
+    Normalize ATX headings (`#`..`######`) and handwritten `#tag` / `#1`..`#4` lines:
+    - Expand explicit `#1 Title`..`#4 Title` shorthand prefixes into `#`..`####` headings
+      (`#2026` without trailing whitespace stays an untouched `#2026` tag).
+    - When `convert_single_hash_to_tag=True` (fresh VLM/OCR output), convert accidental
+      single-hash spaced lines (`# bla`, `# test`) deterministically into `#bla`, `#test`
+      so VLM spacing noise never produces accidental H1 headings.
+    - When `convert_single_hash_to_tag=False` (downstream passes after native `.note`
+      Title and Edit Studio `H1` injection), preserve existing `# ` H1 headings 1:1.
+    - Preserve `##`..`######` headings, strip duplicate leading/trailing `#` markers and
+      outer bold/underline wrappers, protect bullets/checkboxes, and never alter fences.
+    """
+    if not markdown_text:
+        return markdown_text
+
+    normalized_lines: list[str] = []
+    in_fence = False
+
+    for line in markdown_text.splitlines():
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            normalized_lines.append(line)
+            continue
+
+        if in_fence:
+            normalized_lines.append(line)
+            continue
+
+        shorthand_match = _SHORTHAND_HEADING_LINE_RE.match(line)
+        if shorthand_match:
+            hashes = "#" * int(shorthand_match.group(1))
+            body = shorthand_match.group(2).strip()
+        else:
+            if convert_single_hash_to_tag:
+                tag_match = _SINGLE_HASH_TAG_LINE_RE.match(line)
+                if tag_match:
+                    normalized_lines.append(
+                        f"{tag_match.group(1)}#{tag_match.group(2)}{tag_match.group(3)}"
+                    )
+                    continue
+
+            pattern = (
+                _ATX_MULTI_HASH_LINE_PATTERN
+                if convert_single_hash_to_tag
+                else _ATX_HEADING_LINE_PATTERN
+            )
+            match = pattern.match(line)
+            if not match:
+                normalized_lines.append(line)
+                continue
+            hashes, body = match.group(1), match.group(2).strip()
+
+        while True:
+            prev_body = body
+            body = _ATX_TRAILING_HASHES_PATTERN.sub("", body).strip()
+            body = _ATX_LEADING_HASHES_PATTERN.sub("", body).strip()
+            for marker in ("***", "___", "**", "__"):
+                if (
+                    len(body) > len(marker) * 2
+                    and body.startswith(marker)
+                    and body.endswith(marker)
+                ):
+                    inner = body[len(marker) : -len(marker)].strip()
+                    if inner and marker not in inner:
+                        body = inner
+            if body == prev_body:
+                break
+
+        if not body:
+            normalized_lines.append(line)
+        elif _BULLET_LIST_BODY_PATTERN.match(body) or _CHECKBOX_BODY_PATTERN.match(body):
+            normalized_lines.append(body)
+        else:
+            normalized_lines.append(f"{hashes} {body}")
+
+    result = "\n".join(normalized_lines)
+    if markdown_text.endswith("\n") and not result.endswith("\n"):
+        result += "\n"
+    return result
+
+
+def normalize_page_bullets(markdown_text: str) -> str:
+    """
+    Normalize non-standard handwritten bullets cleanly outside fenced code blocks:
+    - Convert Unicode bullet/dash prefixes (`–`, `—`, `−`, `•` + whitespace) to `- `,
+      preserving leading indentation.
+    - Drop isolated empty bullet/dash lines (`-`, `–`, `•`, etc.) while keeping `---`
+      Markdown horizontal rules intact.
+    - Convert contiguous runs of `>= 2` lines starting with small open circles (`o `, `○ `, `◦ `)
+      into `- ` Markdown bullets (never modifying single isolated prose lines).
+    """
+    if not markdown_text:
+        return markdown_text
+
+    unicode_bullet_re = re.compile(r"^([ \t]*)[–—−•][ \t]+(\S.*)$")
+    empty_bullet_re = re.compile(r"^[ \t]*[-*•–—−][ \t]*$")
+    open_circle_re = re.compile(r"^([ \t]*)[o○◦][ \t]+(\S.+)$")
+
+    raw_lines = markdown_text.splitlines()
+    # Track which non-fence line indices belong to >= 2 consecutive open-circle list items
+    open_circle_indices: set[int] = set()
+    in_fence = False
+    run_indices: list[int] = []
+
+    def _flush_circle_run() -> None:
+        if len(run_indices) >= 2:
+            open_circle_indices.update(run_indices)
+        run_indices.clear()
+
+    for idx, line in enumerate(raw_lines):
+        if _FENCE_LINE_PATTERN.match(line):
+            _flush_circle_run()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if open_circle_re.match(line):
+            run_indices.append(idx)
+        else:
+            _flush_circle_run()
+    _flush_circle_run()
+
+    normalized_lines: list[str] = []
+    in_fence = False
+    for idx, line in enumerate(raw_lines):
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            normalized_lines.append(line)
+            continue
+        if in_fence:
+            normalized_lines.append(line)
+            continue
+
+        if empty_bullet_re.match(line):
+            continue
+
+        u_match = unicode_bullet_re.match(line)
+        if u_match:
+            normalized_lines.append(f"{u_match.group(1)}- {u_match.group(2)}")
+            continue
+
+        if idx in open_circle_indices:
+            c_match = open_circle_re.match(line)
+            if c_match:
+                normalized_lines.append(f"{c_match.group(1)}- {c_match.group(2)}")
+                continue
+
+        normalized_lines.append(line)
+
+    result = re.sub(r"\n{3,}", "\n\n", "\n".join(normalized_lines))
+    if markdown_text.endswith("\n") and result and not result.endswith("\n"):
+        result += "\n"
+    return result
+
+
+def normalize_page_checkboxes(markdown_text: str) -> str:
+    """
+    Deterministically normalize Unicode checkbox lines (☐/□/▢ -> `- [ ]`,
+    ☑/☒/✓/✔/✅ -> `- [x]`), numbered Markdown checkboxes (`3) - [x] Yes` -> `- [x] Yes`),
+    and bare `[ ] ` / `[x] ` lines into Obsidian task items while leaving inline
+    checkmarks and fenced code blocks untouched.
+    """
+    if not markdown_text:
+        return markdown_text
+
+    normalized_lines: list[str] = []
+    in_fence = False
+
+    for line in markdown_text.splitlines():
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            normalized_lines.append(line)
+            continue
+
+        if in_fence:
+            normalized_lines.append(line)
+            continue
+
+        unchecked_match = _UNICODE_UNCHECKED_LINE_RE.match(line)
+        if unchecked_match:
+            indent = unchecked_match.group(1) or ""
+            body = (unchecked_match.group(2) or "").strip()
+            normalized_lines.append(f"{indent}- [ ] {body}" if body else f"{indent}- [ ]")
+            continue
+
+        checked_match = _UNICODE_CHECKED_LINE_RE.match(line)
+        if checked_match:
+            indent = checked_match.group(1) or ""
+            body = (checked_match.group(2) or "").strip()
+            normalized_lines.append(f"{indent}- [x] {body}" if body else f"{indent}- [x]")
+            continue
+
+        numbered_md_match = _NUMBERED_MD_CHECKBOX_LINE_RE.match(line)
+        if numbered_md_match:
+            indent = numbered_md_match.group(1) or ""
+            mark = numbered_md_match.group(2).lower()
+            body = numbered_md_match.group(3).strip()
+            normalized_lines.append(f"{indent}- [{mark}] {body}")
+            continue
+
+        bracket_match = _BRACKET_CHECKBOX_LINE_RE.match(line)
+        if bracket_match:
+            indent = bracket_match.group(1) or ""
+            mark = bracket_match.group(2).lower()
+            body = bracket_match.group(3).strip()
+            normalized_lines.append(f"{indent}- [{mark}] {body}")
+            continue
+
+        normalized_lines.append(line)
+
+    result = "\n".join(normalized_lines)
+    if markdown_text.endswith("\n") and not result.endswith("\n"):
+        result += "\n"
+    return result
+
+
 def hash_pixmap_for_cache(pixmap) -> str:
     """
     Hash stable visual pixmap data for page-level OCR cache matching.
@@ -1646,7 +2201,7 @@ def normalize_edit_regions_list(raw_regions: object) -> list[dict]:
         if not isinstance(entry, dict):
             continue
         kind = str(entry.get("kind", "")).strip().lower()
-        if kind not in {"image", "ignore"}:
+        if kind not in {"image", "ignore", "heading"}:
             continue
         box = normalize_visual_box_2d(entry.get("box_2d"))
         if box is None:
@@ -1658,7 +2213,13 @@ def normalize_edit_regions_list(raw_regions: object) -> list[dict]:
             "kind": kind,
             "box_2d": [int(round(v)) for v in box],
         }
-        if caption:
+        if kind == "heading":
+            try:
+                raw_level = int(entry.get("heading_level", 2))
+            except (TypeError, ValueError):
+                raw_level = 2
+            item["heading_level"] = min(4, max(1, raw_level))
+        elif caption:
             item["caption"] = caption
         normalized.append(item)
     return normalized
@@ -1710,47 +2271,80 @@ def resolve_valid_edit_regions_by_page(
 def effective_page_hashes_with_edit_regions(
     base_page_hashes: list[str],
     note_file: Path | None,
+    native_headings_by_page: dict[int, list[dict]] | None = None,
 ) -> tuple[list[str], dict[int, list[dict]]]:
     """
-    Combine each page's visual hash with its active Sync Edit Mode regions so
-    saving or updating regions in Sync Edit Mode invalidates only that page's cache.
+    Combine each page's visual hash with its active Sync Edit Mode regions and any
+    native Supernote heading metadata on that page so updates invalidate only affected pages.
+    Pages without edit regions or native headings keep their exact base hash.
     """
     regions_by_page = resolve_valid_edit_regions_by_page(note_file, base_page_hashes)
-    if not regions_by_page:
+    headings_by_page = (
+        native_headings_by_page
+        if native_headings_by_page is not None
+        else extract_note_native_headings(note_file)
+    )
+    if not regions_by_page and not headings_by_page:
         return list(base_page_hashes), {}
 
     effective_hashes: list[str] = []
     for page_number, base_hash in enumerate(base_page_hashes, start=1):
+        current_hash = base_hash
         regions = regions_by_page.get(page_number)
-        if not regions:
-            effective_hashes.append(base_hash)
-        else:
+        if regions:
             canonical = json.dumps(
                 [
                     {
                         "kind": r["kind"],
                         "box_2d": r["box_2d"],
                         "caption": r.get("caption", ""),
+                        "heading_level": r.get("heading_level"),
                     }
                     for r in regions
                 ],
                 sort_keys=True,
                 separators=(",", ":"),
             )
-            combined = hashlib.sha256(f"{base_hash}|edit_regions:{canonical}".encode("utf-8")).hexdigest()
-            effective_hashes.append(combined)
+            current_hash = hashlib.sha256(
+                f"{current_hash}|edit_regions:{canonical}".encode("utf-8")
+            ).hexdigest()
+
+        page_headings = headings_by_page.get(page_number)
+        if page_headings:
+            canonical_headings = json.dumps(
+                [
+                    {
+                        "level": h["level"],
+                        "box_2d": h["box_2d"],
+                    }
+                    for h in page_headings
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            current_hash = hashlib.sha256(
+                f"{current_hash}|native_headings:{canonical_headings}".encode("utf-8")
+            ).hexdigest()
+
+        effective_hashes.append(current_hash)
     return effective_hashes, regions_by_page
 
 
 def mask_page_image_bytes_for_ocr(
     page_image_bytes: bytes,
     regions: list[dict],
+    draw_image_placeholders: bool = False,
 ) -> bytes:
     """
-    White out all manual `image` and `ignore` rectangles on `page_image_bytes`
-    so the OCR model only sees and transcribes the remaining unselected area.
+    White out manual `image` and `ignore` rectangles on `page_image_bytes` so
+    OCR transcribes only the remaining text (`heading` regions stay unmasked).
+    Manual `image` regions expand by the same 1% padding used when cropping so
+    boundary characters are never duplicated in text and image.
+    When `draw_image_placeholders=True`, draw a crisp `[[VISUAL_N]]` box label inside
+    each whited-out `image` region so VLMs emit `[[VISUAL_N]]` at the exact flow slot.
     """
-    if not regions:
+    maskable = [r for r in regions if r.get("kind") in {"image", "ignore"}]
+    if not maskable:
         return page_image_bytes
     try:
         from PIL import Image, ImageDraw
@@ -1763,17 +2357,71 @@ def mask_page_image_bytes_for_ocr(
         if width <= 0 or height <= 0:
             return page_image_bytes
         draw = ImageDraw.Draw(masked)
-        for region in regions:
+        for region in maskable:
             box = normalize_visual_box_2d(region.get("box_2d"))
             if box is None:
                 continue
             ymin, xmin, ymax, xmax = box
-            left = max(0, int(math.floor((xmin / 1000.0) * width)))
-            top = max(0, int(math.floor((ymin / 1000.0) * height)))
-            right = min(width, int(math.ceil((xmax / 1000.0) * width)))
-            bottom = min(height, int(math.ceil((ymax / 1000.0) * height)))
+            raw_left = (xmin / 1000.0) * width
+            raw_top = (ymin / 1000.0) * height
+            raw_right = (xmax / 1000.0) * width
+            raw_bottom = (ymax / 1000.0) * height
+            pad_x = max(0.0, width * 0.01) if region.get("kind") == "image" else 0.0
+            pad_y = max(0.0, height * 0.01) if region.get("kind") == "image" else 0.0
+            left = max(0, int(math.floor(raw_left - pad_x)))
+            top = max(0, int(math.floor(raw_top - pad_y)))
+            right = min(width, int(math.ceil(raw_right + pad_x)))
+            bottom = min(height, int(math.ceil(raw_bottom + pad_y)))
             if right > left and bottom > top:
                 draw.rectangle([left, top, right, bottom], fill=(255, 255, 255))
+
+        if draw_image_placeholders:
+            from PIL import ImageFont
+
+            sorted_images = sorted(
+                [r for r in regions if r.get("kind") == "image"],
+                key=lambda r: (
+                    r["box_2d"][0] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+                    r["box_2d"][1] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+                ),
+            )
+            for v_idx, region in enumerate(sorted_images, start=1):
+                box = normalize_visual_box_2d(region.get("box_2d"))
+                if box is None:
+                    continue
+                ymin, xmin, ymax, xmax = box
+                pad_x = max(0.0, width * 0.01)
+                pad_y = max(0.0, height * 0.01)
+                left = max(0, int(math.floor((xmin / 1000.0) * width - pad_x)))
+                top = max(0, int(math.floor((ymin / 1000.0) * height - pad_y)))
+                right = min(width, int(math.ceil((xmax / 1000.0) * width + pad_x)))
+                bottom = min(height, int(math.ceil((ymax / 1000.0) * height + pad_y)))
+                box_w = right - left
+                box_h = bottom - top
+                if box_w < 24 or box_h < 18:
+                    continue
+                inset_l = left + 2
+                inset_t = top + 2
+                inset_r = right - 3
+                inset_b = bottom - 3
+                if inset_r > inset_l and inset_b > inset_t:
+                    draw.rectangle([inset_l, inset_t, inset_r, inset_b], outline=(110, 110, 110), width=2)
+                label = f"[[VISUAL_{v_idx}]]"
+                font_size = max(
+                    14,
+                    min(36, int(box_h * 0.28), int((box_w * 0.72) / max(1.0, len(label) * 0.62))),
+                )
+                try:
+                    font = ImageFont.load_default(size=font_size)
+                except TypeError:
+                    font = ImageFont.load_default()
+                bbox = draw.textbbox((0, 0), label, font=font)
+                tw = max(1, bbox[2] - bbox[0])
+                th = max(1, bbox[3] - bbox[1])
+                tx = left + max(2, (box_w - tw) // 2) - bbox[0]
+                ty = top + max(2, (box_h - th) // 2) - bbox[1]
+                draw.text((tx, ty), label, fill=(25, 25, 25), font=font)
+
         buf = io.BytesIO()
         masked.save(buf, format="PNG")
         return buf.getvalue()
@@ -1840,15 +2488,424 @@ def extract_manual_image_regions_for_page(
     return embeds, saved_filenames
 
 
+_VISUAL_PLACEHOLDER_TOKEN_RE = re.compile(r"\[{1,2}\s*VISUAL_(\d+)\s*\]{1,2}", re.IGNORECASE)
+
+
+def strip_unplaced_visual_placeholders(markdown_text: str) -> str:
+    """Remove any unreplaced `[[VISUAL_N]]` tokens outside fenced code blocks."""
+    if not markdown_text or "visual_" not in markdown_text.lower():
+        return markdown_text
+
+    cleaned_lines: list[str] = []
+    in_fence = False
+    for line in markdown_text.splitlines():
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            cleaned_lines.append(line)
+            continue
+        if in_fence:
+            cleaned_lines.append(line)
+            continue
+        if _VISUAL_PLACEHOLDER_TOKEN_RE.search(line):
+            stripped_line = _VISUAL_PLACEHOLDER_TOKEN_RE.sub("", line).strip()
+            if not stripped_line:
+                continue
+            cleaned_lines.append(stripped_line)
+        else:
+            cleaned_lines.append(line)
+
+    collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines)).strip()
+    if markdown_text.endswith("\n") and collapsed and not collapsed.endswith("\n"):
+        collapsed += "\n"
+    return collapsed
+
+
+def replace_visual_placeholder_in_markdown(
+    page_markdown: str,
+    visual_id: str,
+    image_embed: str,
+) -> tuple[str, bool]:
+    """
+    Replace an exact `[[VISUAL_N]]` placeholder token (even if wrapped in bold/italic
+    or sharing whitespace) with `image_embed` on its own clean Markdown paragraph.
+    """
+    cleaned_id = str(visual_id or "").strip()
+    if not cleaned_id or not page_markdown:
+        return page_markdown, False
+
+    token_pattern = re.compile(
+        r"(?:\*{1,2}|_{1,2})?\s*\[{1,2}\s*" + re.escape(cleaned_id) + r"\s*\]{1,2}\s*(?:\*{1,2}|_{1,2})?",
+        re.IGNORECASE,
+    )
+    if not token_pattern.search(page_markdown):
+        return page_markdown, False
+
+    replaced = token_pattern.sub(f"\n\n{image_embed}\n\n", page_markdown, count=1)
+    replaced = re.sub(r"\n{3,}", "\n\n", replaced).strip()
+    return replaced, True
+
+
+def remap_box_2d_for_crop(
+    box_2d: object,
+    orig_size: tuple[int, int],
+    crop_box: tuple[int, int, int, int],
+) -> list[int] | None:
+    """Remap a normalized [ymin, xmin, ymax, xmax] 0..1000 box into cropped pixel coordinates."""
+    normalized = normalize_visual_box_2d(box_2d)
+    if normalized is None:
+        return None
+    orig_w, orig_h = orig_size
+    c_left, c_top, c_right, c_bottom = crop_box
+    crop_w = c_right - c_left
+    crop_h = c_bottom - c_top
+    if orig_w <= 0 or orig_h <= 0 or crop_w <= 0 or crop_h <= 0:
+        return [int(round(v)) for v in normalized]
+
+    ymin, xmin, ymax, xmax = normalized
+    px_left = (xmin / 1000.0) * orig_w
+    px_top = (ymin / 1000.0) * orig_h
+    px_right = (xmax / 1000.0) * orig_w
+    px_bottom = (ymax / 1000.0) * orig_h
+
+    new_xmin = max(0, min(1000, int(round(((px_left - c_left) / float(crop_w)) * 1000.0))))
+    new_ymin = max(0, min(1000, int(round(((px_top - c_top) / float(crop_h)) * 1000.0))))
+    new_xmax = max(
+        new_xmin + 1 if new_xmin < 1000 else 1000,
+        min(1000, int(round(((px_right - c_left) / float(crop_w)) * 1000.0))),
+    )
+    new_ymax = max(
+        new_ymin + 1 if new_ymin < 1000 else 1000,
+        min(1000, int(round(((px_bottom - c_top) / float(crop_h)) * 1000.0))),
+    )
+    return [new_ymin, new_xmin, new_ymax, new_xmax]
+
+
+def compute_page_ink_vertical_span(
+    page_image_bytes: bytes,
+    white_threshold: int = 165,
+    exclude_regions: list[dict] | None = None,
+) -> tuple[float, float] | None:
+    """
+    Measure the vertical normalized span `(ink_ymin, ink_ymax)` in `0..1000` of
+    dark handwritten ink on the page (ignoring light-gray Supernote templates and
+    any `exclude_regions` such as `ignore` boxes) for accurate flow placement.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(page_image_bytes)) as raw_image:
+            gray = raw_image.convert("L").copy()
+            width, height = gray.size
+            if width <= 0 or height <= 0:
+                return None
+            if exclude_regions:
+                draw = ImageDraw.Draw(gray)
+                for region in exclude_regions:
+                    box = normalize_visual_box_2d(region.get("box_2d"))
+                    if box is None:
+                        continue
+                    ymin, xmin, ymax, xmax = box
+                    left = max(0, int(math.floor((xmin / 1000.0) * width)))
+                    top = max(0, int(math.floor((ymin / 1000.0) * height)))
+                    right = min(width, int(math.ceil((xmax / 1000.0) * width)))
+                    bottom = min(height, int(math.ceil((ymax / 1000.0) * height)))
+                    if right > left and bottom > top:
+                        draw.rectangle([left, top, right, bottom], fill=255)
+            mask = gray.point(lambda p: 255 if p < white_threshold else 0)
+            bbox = mask.getbbox()
+            if bbox is None and white_threshold < 235:
+                mask = gray.point(lambda p: 255 if p < 235 else 0)
+                bbox = mask.getbbox()
+            if bbox is None:
+                return None
+            _left, top, _right, bottom = bbox
+            ymin = max(0.0, min(1000.0, (top / float(height)) * 1000.0))
+            ymax = max(ymin, min(1000.0, (bottom / float(height)) * 1000.0))
+            return (ymin, ymax)
+    except Exception:
+        return None
+
+
+def _box_overlap_or_containment(box_a: list[int], box_b: list[int]) -> bool:
+    ay1, ax1, ay2, ax2 = box_a
+    by1, bx1, by2, bx2 = box_b
+    inter_y1 = max(ay1, by1)
+    inter_x1 = max(ax1, bx1)
+    inter_y2 = min(ay2, by2)
+    inter_x2 = min(ax2, bx2)
+    if inter_y2 <= inter_y1 or inter_x2 <= inter_x1:
+        return False
+    inter_area = float((inter_y2 - inter_y1) * (inter_x2 - inter_x1))
+    area_a = float(max(1, (ay2 - ay1) * (ax2 - ax1)))
+    area_b = float(max(1, (by2 - by1) * (bx2 - bx1)))
+    iou = inter_area / max(1.0, area_a + area_b - inter_area)
+    if iou >= 0.30:
+        return True
+    cy_a, cx_a = (ay1 + ay2) / 2.0, (ax1 + ax2) / 2.0
+    if by1 <= cy_a <= by2 and bx1 <= cx_a <= bx2:
+        return True
+    cy_b, cx_b = (by1 + by2) / 2.0, (bx1 + bx2) / 2.0
+    return ay1 <= cy_b <= ay2 and ax1 <= cx_b <= ax2
+
+
+def merge_explicit_page_headings(
+    native_headings: list[dict] | None,
+    edit_regions: list[dict] | None,
+) -> list[dict]:
+    """
+    Merge manual `heading` regions (H1-H4) from Sync Edit Studio with native
+    Supernote `.note` TITLE metadata. Manual headings override overlapping native boxes.
+    """
+    merged: list[dict] = []
+    manual_boxes: list[list[int]] = []
+
+    for region in edit_regions or []:
+        if region.get("kind") != "heading":
+            continue
+        box = normalize_visual_box_2d(region.get("box_2d"))
+        if box is None:
+            continue
+        box_int = [int(round(v)) for v in box]
+        try:
+            level = min(4, max(1, int(region.get("heading_level", 2))))
+        except (TypeError, ValueError):
+            level = 2
+        merged.append(
+            {
+                "level": level,
+                "markdown_level": level,
+                "markdown_prefix": "#" * level,
+                "box_2d": box_int,
+                "top_pct": round(box_int[0] / 10.0, 1),
+                "source": "manual",
+            }
+        )
+        manual_boxes.append(box_int)
+
+    for heading in native_headings or []:
+        box = normalize_visual_box_2d(heading.get("box_2d"))
+        if box is None:
+            continue
+        box_int = [int(round(v)) for v in box]
+        if any(_box_overlap_or_containment(box_int, m_box) for m_box in manual_boxes):
+            continue
+        item = dict(heading)
+        item.setdefault("source", "native")
+        merged.append(item)
+
+    merged.sort(key=lambda item: (item["box_2d"][0], item["box_2d"][1]))
+    return merged
+
+
+def _select_line_weighted_slot(
+    paragraphs: list[str],
+    box_2d: object,
+    ink_vertical_span: tuple[float, float] | None = None,
+) -> int:
+    normalized_box = normalize_visual_box_2d(box_2d)
+    if normalized_box is None or not paragraphs:
+        return len(paragraphs)
+
+    ymin, _xmin, ymax, _xmax = normalized_box
+    center_y = (ymin + ymax) / 2.0
+    if (
+        ink_vertical_span is not None
+        and len(ink_vertical_span) == 2
+        and (ink_vertical_span[1] - ink_vertical_span[0]) >= 40.0
+    ):
+        ink_min, ink_max = ink_vertical_span
+        rel_y = max(0.0, min(1.0, (center_y - ink_min) / (ink_max - ink_min)))
+    else:
+        rel_y = max(0.0, min(1.0, center_y / 1000.0))
+
+    if rel_y <= 0.10:
+        return 0
+    if rel_y >= 0.92:
+        return len(paragraphs)
+
+    weights = [
+        max(1, sum(1 for ln in p.splitlines() if ln.strip()))
+        for p in paragraphs
+    ]
+    total_weight = float(sum(weights))
+    boundaries: list[float] = [0.0]
+    acc = 0.0
+    for w in weights:
+        acc += w
+        boundaries.append(acc / total_weight)
+
+    best_slot = min(
+        range(len(boundaries)),
+        key=lambda idx: (abs(boundaries[idx] - rel_y), idx),
+    )
+    return best_slot
+
+
+def _split_markdown_into_flow_blocks(clean_md: str) -> list[str]:
+    """
+    Split `clean_md` into fine-grained logical flow blocks (headings, bullet runs,
+    checkbox runs, tables, fenced blocks, individual single-newline text lines) so
+    Y-fallback image/heading insertion finds boundaries even when lines lack blank lines.
+    """
+    if not clean_md or not clean_md.strip():
+        return []
+
+    bullet_line_re = re.compile(r"^[ \t]*(?:[-*–—−•]|[o○◦])[ \t]+(?:\S.*)$")
+    checkbox_line_re = re.compile(r"^[ \t]*(?:[-*•][ \t]+)?(?:\[[ xX]\]|[☐□▢☑☒✓✔✅])[ \t]*.*$")
+    table_line_re = re.compile(r"^[ \t]*\|.*$")
+
+    blocks: list[str] = []
+    lines = clean_md.splitlines()
+    idx = 0
+    n = len(lines)
+
+    while idx < n:
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+
+        if _FENCE_LINE_PATTERN.match(line):
+            fence_lines = [line]
+            idx += 1
+            while idx < n:
+                fence_lines.append(lines[idx])
+                if _FENCE_LINE_PATTERN.match(lines[idx]):
+                    idx += 1
+                    break
+                idx += 1
+            blocks.append("\n".join(fence_lines).strip())
+            continue
+
+        if table_line_re.match(line):
+            tbl_lines = [line]
+            idx += 1
+            while idx < n and lines[idx].strip() and table_line_re.match(lines[idx]):
+                tbl_lines.append(lines[idx])
+                idx += 1
+            blocks.append("\n".join(tbl_lines).strip())
+            continue
+
+        if _ATX_HEADING_LINE_PATTERN.match(line):
+            blocks.append(line.strip())
+            idx += 1
+            continue
+
+        if checkbox_line_re.match(line):
+            chk_lines = [line]
+            idx += 1
+            while (
+                idx < n
+                and lines[idx].strip()
+                and not _FENCE_LINE_PATTERN.match(lines[idx])
+                and checkbox_line_re.match(lines[idx])
+            ):
+                chk_lines.append(lines[idx])
+                idx += 1
+            blocks.append("\n".join(chk_lines).strip())
+            continue
+
+        if bullet_line_re.match(line) and not checkbox_line_re.match(line):
+            bul_lines = [line]
+            idx += 1
+            while (
+                idx < n
+                and lines[idx].strip()
+                and not _FENCE_LINE_PATTERN.match(lines[idx])
+                and bullet_line_re.match(lines[idx])
+                and not checkbox_line_re.match(lines[idx])
+            ):
+                bul_lines.append(lines[idx])
+                idx += 1
+            blocks.append("\n".join(bul_lines).strip())
+            continue
+
+        blocks.append(line.strip())
+        idx += 1
+
+    return [b for b in blocks if b]
+
+
+def insert_visual_embed_by_y_position(
+    page_markdown: str,
+    box_2d: object,
+    image_embed: str,
+    ink_vertical_span: tuple[float, float] | None = None,
+) -> str:
+    """
+    Insert a single `image_embed` (or standalone block) into `page_markdown` using
+    its ink-span-normalized vertical center (`box_2d`) weighted by paragraph line counts.
+    """
+    normalized_box = normalize_visual_box_2d(box_2d)
+    if normalized_box is None:
+        return append_extracted_visuals(page_markdown, [image_embed])
+
+    clean_md = page_markdown.strip()
+    if not clean_md:
+        return image_embed
+
+    paragraphs = _split_markdown_into_flow_blocks(clean_md)
+    if not paragraphs:
+        return image_embed
+
+    slot = _select_line_weighted_slot(paragraphs, normalized_box, ink_vertical_span=ink_vertical_span)
+    assembled = paragraphs[:slot] + [image_embed] + paragraphs[slot:]
+    return "\n\n".join(assembled).strip()
+
+
+def append_manual_image_placeholder_hints_to_prompt(
+    prompt: str,
+    page_regions: list[dict] | None,
+) -> str:
+    """
+    Tell the VLM which boxed placeholder labels (`[[VISUAL_1]]`, `[[VISUAL_2]]`, ...)
+    correspond to manually cropped Sync Edit Mode images so they land at their exact flow slot.
+    """
+    if not page_regions:
+        return prompt
+    image_regions = [r for r in page_regions if r.get("kind") == "image"]
+    if not image_regions:
+        return prompt
+
+    image_regions.sort(
+        key=lambda r: (
+            r["box_2d"][0] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+            r["box_2d"][1] if isinstance(r.get("box_2d"), list) and len(r["box_2d"]) == 4 else 0,
+        )
+    )
+
+    hint_lines = [
+        "",
+        "Image Region Placeholders on this page:",
+        "The white boxes containing labels listed below mark manually cropped sketches/diagrams.",
+        "Keep each placeholder token (such as [[VISUAL_1]]) on its own line in your Markdown output at the exact vertical reading position where that box appears:",
+    ]
+    for index, region in enumerate(image_regions, start=1):
+        box = normalize_visual_box_2d(region.get("box_2d"))
+        if box is None:
+            continue
+        ymin, xmin, ymax, xmax = box
+        center_pct = ((ymin + ymax) / 2.0) / 10.0
+        hint_lines.append(
+            f"- [[VISUAL_{index}]] at ~{center_pct:.0f}% from top (normalized box [ymin, xmin, ymax, xmax] = {[int(round(ymin)), int(round(xmin)), int(round(ymax)), int(round(xmax))]})"
+        )
+    if len(hint_lines) <= 4:
+        return prompt
+    return prompt + "\n" + "\n".join(hint_lines)
+
+
 def insert_manual_images_by_vertical_position(
     page_markdown: str,
     image_regions: list[dict],
     embeds: list[str],
+    ink_vertical_span: tuple[float, float] | None = None,
 ) -> str:
     """
-    Insert manually selected Sync Edit Mode image embeds into `page_markdown` at
-    their approximate vertical reading position (based on each region's center Y
-    in 0..1000) instead of always appending them at the bottom of the page.
+    Insert manually selected Sync Edit Mode image embeds into `page_markdown`:
+    prefer deterministic `[[VISUAL_N]]` placeholder replacement emitted by the VLM,
+    and fall back to ink-span-normalized, line-weighted vertical placement.
     """
     if not embeds:
         return page_markdown
@@ -1867,21 +2924,34 @@ def insert_manual_images_by_vertical_position(
     if len(sorted_regions) != len(embeds):
         return append_extracted_visuals(clean_md, embeds)
 
-    paragraphs = [p.strip() for p in re.split(r"\n{2,}", clean_md) if p.strip()]
+    updated = clean_md
+    unplaced_pairs: list[tuple[dict, str]] = []
+    for index, (region, embed) in enumerate(zip(sorted_regions, embeds), start=1):
+        replaced_md, was_placed = replace_visual_placeholder_in_markdown(
+            updated,
+            f"VISUAL_{index}",
+            embed,
+        )
+        if was_placed:
+            updated = replaced_md
+        else:
+            unplaced_pairs.append((region, embed))
+
+    updated = strip_unplaced_visual_placeholders(updated)
+    if not unplaced_pairs:
+        return re.sub(r"\n{3,}", "\n\n", updated).strip()
+
+    paragraphs = _split_markdown_into_flow_blocks(updated)
     if not paragraphs:
         return "\n\n".join(embeds)
 
-    # Map each image's vertical center (0.0 .. 1.0) to a slot index in 0..len(paragraphs)
     buckets: dict[int, list[str]] = {}
-    for region, embed in zip(sorted_regions, embeds):
-        box = region.get("box_2d") or [1000, 0, 1000, 1000]
-        center_ratio = ((float(box[0]) + float(box[2])) / 2.0) / 1000.0
-        if center_ratio <= 0.14:
-            slot = 0
-        elif center_ratio >= 0.84:
-            slot = len(paragraphs)
-        else:
-            slot = max(0, min(len(paragraphs), int(round(center_ratio * len(paragraphs)))))
+    for region, embed in unplaced_pairs:
+        slot = _select_line_weighted_slot(
+            paragraphs,
+            region.get("box_2d"),
+            ink_vertical_span=ink_vertical_span,
+        )
         buckets.setdefault(slot, []).append(embed)
 
     assembled: list[str] = []
@@ -1891,7 +2961,7 @@ def insert_manual_images_by_vertical_position(
         if idx < len(paragraphs):
             assembled.append(paragraphs[idx])
 
-    return "\n\n".join(assembled).strip()
+    return re.sub(r"\n{3,}", "\n\n", "\n\n".join(assembled)).strip()
 
 
 def prepare_edit_preview_payload(
@@ -1911,7 +2981,12 @@ def prepare_edit_preview_payload(
         use_notebook(notebook)
         if not SOURCE_DIR.exists():
             continue
-        matches = select_note_files_in_source(SOURCE_DIR, note_file_filter)
+        excluded_dirs = compute_excluded_child_source_dirs(SOURCE_DIR, NOTEBOOKS)
+        matches = select_note_files_in_source(
+            SOURCE_DIR,
+            note_file_filter,
+            excluded_dirs=excluded_dirs,
+        )
         if matches:
             target_note = matches[0]
             target_notebook = notebook
@@ -1972,11 +3047,12 @@ def prepare_edit_preview_payload(
     if target_notebook is not None:
         effective_vault = resolve_vault_root_for_dir(OBSIDIAN_NOTE_DIR, VAULT_DIR)
         exposed_vault_dir = str(effective_vault)
+        default_note_dir = resolve_default_note_obsidian_dir(target_note)
         try:
-            rel_default = OBSIDIAN_NOTE_DIR.expanduser().resolve().relative_to(effective_vault).as_posix()
+            rel_default = default_note_dir.expanduser().resolve().relative_to(effective_vault).as_posix()
             default_obsidian_folder = "." if rel_default == "." else rel_default
         except ValueError:
-            default_obsidian_folder = str(target_notebook.get("obsidian_note_folder", "")).strip()
+            default_obsidian_folder = resolve_note_obsidian_folder_rel(target_note)
     else:
         effective_vault = VAULT_DIR if has_default_vault else Path.home()
         exposed_vault_dir = str(VAULT_DIR) if has_default_vault else ""
@@ -2014,6 +3090,19 @@ Preserve the handwriting as exactly as possible.
 Do not correct spelling, grammar, wording, or mathematical notation.
 Keep line breaks where they help readability.
 
+Headings & Tags:
+Do NOT guess or invent Markdown headings.
+Transcribe literally: NEVER invent or add #, ##, ###, ####, #1, #2, #3, or #4 on your own — not even for page titles, boxed text, underlined titles, or short section labels like 'Tabelle'.
+ONLY output # characters if they are physically handwritten in ink on the page, and copy any handwritten #1, #2, #3, #4, ##, ###, ####, or #tag characters verbatim without adding or removing spaces.
+Transcribe unprefixed titles or prominent text as plain text or **bold**.
+Do not turn normal sentences, bullet points, or **Label:** lines into headings.
+Do not wrap heading text in **bold**.
+
+Bullet Lists & Checkboxes:
+Always use ASCII '- ' for bullet items (never Unicode dashes like '–', '—', or '•').
+Transcribe small open circles (○ / o) at the start of consecutive list items as standard Markdown bullets ('- ').
+Inspect every drawn checkbox carefully: if there is ANY mark inside or crossing the box (checkmark ✓, cross ×, X, or diagonal stroke), output - [x]. Only output - [ ] if the interior of the box is completely empty. Never output Unicode checkbox symbols (☐, ☑, ☒, ✓).
+
 Tables:
 If there is a table, convert it to a Markdown table.
 Do not use HTML tables.
@@ -2035,6 +3124,7 @@ Do not invent details.
 If the page is blank or contains only empty template lines/grids with no handwritten text, return an empty response.
 Do not invent missing content.
 Do not summarize.
+Output raw Markdown directly. Never wrap the entire response in triple backticks (```markdown).
 Return only the transcription."""
 
 def mistral_ocr_pdf(pdf_file: Path, image_dir: Path, obsidian_image_folder: str) -> str:
@@ -2078,7 +3168,7 @@ def mistral_ocr_pdf(pdf_file: Path, image_dir: Path, obsidian_image_folder: str)
         ) from exc
 
     data = response.json()
-    markdown_parts = []
+    mistral_pages = []
 
     for page in data.get("pages", []):
         page_number = int(page.get("index", 0)) + 1
@@ -2116,26 +3206,31 @@ def mistral_ocr_pdf(pdf_file: Path, image_dir: Path, obsidian_image_folder: str)
                 f"![[{obsidian_image_folder}/{image_filename}]]",
             )
 
-        if page_number == 1:
-            markdown_parts.append(f"## Page {page_number}\n\n")
-        else:
-            markdown_parts.append(f"\n\n---\n\n## Page {page_number}\n\n")
-
-        markdown_parts.append(page_markdown)
+        page_markdown = normalize_page_checkboxes(
+            normalize_page_bullets(normalize_page_headings(page_markdown))
+        )
+        mistral_pages.append(page_markdown)
 
     log(f"Mistral OCR finished: {pdf_file}")
 
-    return "".join(markdown_parts).strip() + "\n"
+    return format_ocr_pages(mistral_pages)
 
 
 QWEN3_VL_OCR_PROMPT = """Transcribe the handwritten notes on this page into clean Markdown.
 Rules:
-- Keep the original language, spelling, wording, headings, bullet lists, and meaningful line breaks exactly as written.
+- Keep the original language, spelling, wording, bullet lists, and meaningful line breaks exactly as written.
+- Headings & Tags: Do NOT guess or invent Markdown headings. Transcribe literally: NEVER invent or add #, ##, ###, ####, #1, #2, #3, or #4 on your own — not even for page titles, boxed text, underlined titles, or short section labels like 'Tabelle'. ONLY output # characters if they are physically handwritten in ink on the page, and copy any handwritten #1, #2, #3, #4, ##, ###, ####, or #tag characters verbatim without adding or removing spaces. Transcribe unprefixed titles or prominent text as plain text or **bold**. Never wrap heading text in **bold**.
+- Bullet Lists: Always use ASCII '- ' for bullet items (never Unicode dashes like '–', '—', or '•'). Transcribe small open circles (○ / o) at the start of consecutive list items as standard Markdown bullets ('- ').
+- Checkboxes: Inspect every drawn checkbox carefully: if there is ANY mark inside or crossing the box (checkmark ✓, cross ×, X, or diagonal stroke), output - [x]. Only output - [ ] if the interior of the box is completely empty. Never output Unicode checkbox symbols (☐, ☑, ☒, ✓).
 - Convert tables to Markdown tables (never use HTML tables).
 - Transcribe clear mathematical notation accurately without guessing.
 - If the page is blank or contains only empty template lines/grids with no handwritten text, return an empty response. Never invent or fabricate content.
 - Do not add any introduction, explanation, commentary, or summary.
+- Output raw Markdown directly. Never wrap the entire response in triple backticks (```markdown).
 - Return ONLY the transcribed Markdown text."""
+
+HYBRID_VISUAL_PLACEHOLDER_INSTRUCTION = """Visuals / Sketches:
+- If the page contains any genuine hand-drawn sketch, diagram, chart, or illustration (NOT plain text, headings, checkboxes, or underlines), insert a placeholder token [[VISUAL_1]], [[VISUAL_2]], etc. on its own line at the exact vertical reading position where the drawing appears. Do not describe the drawing."""
 
 QWEN3_VL_VISUAL_FALLBACK_PROMPT = """Inspect this handwritten note page for genuine hand-drawn sketches, diagrams, charts, or graphical tables.
 Do NOT include normal body text, headings, bullet lists, or single underlines.
@@ -2171,10 +3266,15 @@ def should_run_qwen_visual_fallback(model_name: str | None = None) -> bool:
     return bool(HYBRID_QWEN_VISUAL_FALLBACK) and is_modern_ollama_vlm_model(model_name)
 
 
-def resolve_local_ollama_prompt(model_name: str | None = None) -> str:
+def resolve_local_ollama_prompt(
+    model_name: str | None = None,
+    include_visual_placeholders: bool = False,
+) -> str:
     base_prompt = (
         QWEN3_VL_OCR_PROMPT if is_modern_ollama_vlm_model(model_name) else LOCAL_OLLAMA_PROMPT
     )
+    if include_visual_placeholders:
+        base_prompt = f"{base_prompt}\n\n{HYBRID_VISUAL_PLACEHOLDER_INSTRUCTION}"
     effective_custom_instruction = compose_custom_ocr_instruction()
     if effective_custom_instruction:
         return f"{base_prompt}\n\nAdditional user instructions:\n{effective_custom_instruction}"
@@ -2237,6 +3337,106 @@ def strip_thinking_blocks(text: str) -> str:
     return THINK_BLOCK_PATTERN.sub("", text).strip()
 
 
+_OUTER_MD_FENCE_OPEN_RE = re.compile(
+    r"^[ \t]*(`{3,}|~{3,})[ \t]*(markdown|md|mkd|text|txt)?[ \t]*$",
+    re.IGNORECASE,
+)
+_INNER_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*\S+")
+
+
+def strip_outer_markdown_code_fence(text: str) -> str:
+    """
+    Strip an outer fenced Markdown wrapper (e.g. ```markdown ... ```) emitted
+    by VLMs around an entire page while preserving genuine inner code blocks.
+    """
+    if not text:
+        return ""
+
+    current = text.strip()
+    if not current:
+        return ""
+
+    for _ in range(2):
+        lines = current.splitlines()
+        if not lines:
+            return ""
+
+        open_match = _OUTER_MD_FENCE_OPEN_RE.match(lines[0])
+        if not open_match:
+            return current
+
+        fence_str = open_match.group(1)
+        fence_char = fence_str[0]
+        fence_len = len(fence_str)
+        lang_tag = (open_match.group(2) or "").lower()
+
+        close_re = re.compile(
+            r"^[ \t]*" + re.escape(fence_char) + r"{" + str(fence_len) + r",}[ \t]*$"
+        )
+
+        inner_open = False
+        inner_char = ""
+        inner_len = 0
+        outer_close_idx: int | None = None
+
+        for idx in range(1, len(lines)):
+            line = lines[idx]
+            if inner_open:
+                inner_close_re = re.compile(
+                    r"^[ \t]*" + re.escape(inner_char) + r"{" + str(inner_len) + r",}[ \t]*$"
+                )
+                if inner_close_re.match(line):
+                    inner_open = False
+                continue
+
+            if close_re.match(line):
+                outer_close_idx = idx
+                break
+
+            inner_match = _INNER_FENCE_OPEN_RE.match(line)
+            if inner_match:
+                cand_str = inner_match.group(1)
+                cand_char = cand_str[0]
+                cand_len = len(cand_str)
+                if (
+                    fence_len >= 4
+                    or lang_tag in ("markdown", "md", "mkd")
+                    or cand_char != fence_char
+                ):
+                    inner_open = True
+                    inner_char = cand_char
+                    inner_len = cand_len
+
+        if outer_close_idx is not None:
+            if outer_close_idx == len(lines) - 1:
+                current = "\n".join(lines[1:-1]).strip()
+                continue
+            return current
+
+        if inner_open:
+            return current
+
+        partial_close = False
+        if len(lines) > 1 and fence_len > 1:
+            partial_re = re.compile(
+                r"^[ \t]*"
+                + re.escape(fence_char)
+                + r"{1,"
+                + str(fence_len - 1)
+                + r"}[ \t]*$"
+            )
+            partial_close = bool(partial_re.match(lines[-1]))
+
+        if lang_tag in ("markdown", "md", "mkd") or partial_close:
+            body_lines = lines[1:-1] if partial_close else lines[1:]
+            current = "\n".join(body_lines).strip()
+            continue
+
+        return current
+
+    return current
+
+
 def render_ollama_page_pixmap(
     page,
     dpi: int = 200,
@@ -2262,49 +3462,106 @@ def render_ollama_page_pixmap(
     )
 
 
+def whiten_shaded_heading_box_in_grayscale(
+    gray_image,
+    box_2d: object,
+    padding_ratio: float = 0.005,
+    gray_bg_threshold: int = 155,
+    ink_dark_threshold: int = 135,
+) -> None:
+    """
+    Lift shaded gray backgrounds (like Supernote's native Title box) inside known
+    heading regions to pure white (255) when dark handwriting strokes are present,
+    preventing contrast enhancement from obscuring the heading text.
+    """
+    normalized = normalize_visual_box_2d(box_2d)
+    if normalized is None:
+        return
+    width, height = gray_image.size
+    if width <= 0 or height <= 0:
+        return
+    ymin, xmin, ymax, xmax = normalized
+    left = max(0, int(math.floor((xmin / 1000.0 - padding_ratio) * width)))
+    top = max(0, int(math.floor((ymin / 1000.0 - padding_ratio) * height)))
+    right = min(width, int(math.ceil((xmax / 1000.0 + padding_ratio) * width)))
+    bottom = min(height, int(math.ceil((ymax / 1000.0 + padding_ratio) * height)))
+    if right <= left or bottom <= top:
+        return
+
+    patch = gray_image.crop((left, top, right, bottom))
+    pixels = list(
+        patch.get_flattened_data()
+        if hasattr(patch, "get_flattened_data")
+        else patch.getdata()
+    )
+    if not pixels:
+        return
+    total = len(pixels)
+    has_dark_ink = any(p < ink_dark_threshold for p in pixels)
+    mid_gray_count = sum(1 for p in pixels if gray_bg_threshold <= p < 238)
+    if has_dark_ink and (mid_gray_count / float(total)) >= 0.20:
+        cleaned_patch = patch.point(lambda p: 255 if p >= gray_bg_threshold else p)
+        gray_image.paste(cleaned_patch, (left, top))
+
+
 def preprocess_local_ollama_page_image_bytes(
     page_image_bytes: bytes,
     trim_margin_px: int = 28,
     white_threshold: int = 244,
-) -> tuple[bytes, tuple[int, int]]:
+    heading_boxes: list[object] | None = None,
+    return_crop_box: bool = False,
+):
     """
     100% local in-memory image preprocessing using Pillow (zero external/OS calls):
+    - Cleans gray Supernote Title box backgrounds inside explicit `heading_boxes` so
+      black handwriting inside shaded boxes remains crisp.
     - Trims unused whitespace borders around handwritten strokes so the local VLM
-      encodes only active content patches (cutting vision tokens by 30-60% on
-      partially filled pages).
-    - Cleans faint background/template noise and boosts handwriting contrast &
-      sharpness for clearer recognition of fine strokes, umlauts, and math symbols.
-    Returns `(processed_png_bytes, (width, height))`.
+      encodes only active content patches.
+    - Cleans faint background/template noise and boosts handwriting contrast & sharpness.
     """
     try:
         from PIL import Image, ImageEnhance, ImageOps
     except ImportError:
+        if return_crop_box:
+            return page_image_bytes, (0, 0), (0, 0), (0, 0, 0, 0)
         return page_image_bytes, (0, 0)
 
     try:
         with Image.open(io.BytesIO(page_image_bytes)) as raw_image:
             rgb = raw_image.convert("RGB")
             orig_w, orig_h = rgb.size
+            full_box = (0, 0, orig_w, orig_h)
             if orig_w <= 0 or orig_h <= 0:
+                if return_crop_box:
+                    return page_image_bytes, (orig_w, orig_h), (orig_w, orig_h), full_box
                 return page_image_bytes, (orig_w, orig_h)
 
             if not LOCAL_OLLAMA_PREPROCESS_IMAGE:
+                if return_crop_box:
+                    return page_image_bytes, (orig_w, orig_h), (orig_w, orig_h), full_box
                 return page_image_bytes, (orig_w, orig_h)
 
             gray = rgb.convert("L")
             non_white_mask = gray.point(lambda p: 255 if p < white_threshold else 0)
             bbox = non_white_mask.getbbox()
+            effective_crop_box = full_box
             if bbox is not None:
                 c_left, c_top, c_right, c_bottom = bbox
                 margin = max(8, int(trim_margin_px))
-                crop_box = (
+                candidate_crop = (
                     max(0, c_left - margin),
                     max(0, c_top - margin),
                     min(orig_w, c_right + margin),
                     min(orig_h, c_bottom + margin),
                 )
-                if (crop_box[2] - crop_box[0]) >= 32 and (crop_box[3] - crop_box[1]) >= 32:
-                    gray = gray.crop(crop_box)
+                if (candidate_crop[2] - candidate_crop[0]) >= 32 and (candidate_crop[3] - candidate_crop[1]) >= 32:
+                    effective_crop_box = candidate_crop
+
+            for h_box in heading_boxes or []:
+                whiten_shaded_heading_box_in_grayscale(gray, h_box)
+
+            if effective_crop_box != full_box:
+                gray = gray.crop(effective_crop_box)
 
             # Pull faint gray template/paper noise (>= 238) to pure white BEFORE
             # autocontrast so light background noise is never stretched to black,
@@ -2318,21 +3575,25 @@ def preprocess_local_ollama_page_image_bytes(
             final_rgb = cleaned.convert("RGB")
             out = io.BytesIO()
             final_rgb.save(out, format="PNG", optimize=True)
+            if return_crop_box:
+                return out.getvalue(), final_rgb.size, (orig_w, orig_h), effective_crop_box
             return out.getvalue(), final_rgb.size
     except Exception:
+        if return_crop_box:
+            return page_image_bytes, (0, 0), (0, 0), (0, 0, 0, 0)
         return page_image_bytes, (0, 0)
 
 
 def split_tall_page_image_into_strips(
     page_image_bytes: bytes,
     min_height_px: int | None = None,
+    min_aspect_ratio: float | None = None,
     white_threshold: int = 240,
 ) -> list[bytes]:
     """
-    100% local Pillow horizontal band-splitting for densely filled tall pages.
-    If the cropped page height exceeds `min_height_px`, finds the cleanest horizontal
-    whitespace gap near the middle (35%..65% of height) and splits into 2 strips
-    so small local VLMs (e.g. Qwen3-VL 8B) never drop lines at the bottom of dense pages.
+    100% local Pillow horizontal band-splitting for genuinely tall scrolling pages.
+    Only splits when `height > min_height_px` AND `height / width > min_aspect_ratio`
+    (default 1.8), so normal 4:3 Supernote pages (~1.33) are always processed whole.
     """
     if not LOCAL_OLLAMA_SPLIT_TALL_PAGES:
         return [page_image_bytes]
@@ -2340,6 +3601,11 @@ def split_tall_page_image_into_strips(
     threshold_h = LOCAL_OLLAMA_SPLIT_HEIGHT_PX if min_height_px is None else int(min_height_px)
     if threshold_h <= 0:
         return [page_image_bytes]
+    aspect_threshold = (
+        LOCAL_OLLAMA_SPLIT_MIN_ASPECT_RATIO
+        if min_aspect_ratio is None
+        else float(min_aspect_ratio)
+    )
 
     try:
         from PIL import Image
@@ -2350,7 +3616,11 @@ def split_tall_page_image_into_strips(
         with Image.open(io.BytesIO(page_image_bytes)) as raw_image:
             rgb = raw_image.convert("RGB")
             width, height = rgb.size
-            if height <= threshold_h or width < 64:
+            if (
+                height <= threshold_h
+                or width < 64
+                or (aspect_threshold > 0 and (height / float(width)) <= aspect_threshold)
+            ):
                 return [page_image_bytes]
 
             gray = rgb.convert("L")
@@ -2587,7 +3857,7 @@ def _post_ollama_ocr_request(
             f"{json.dumps(response_data)}"
         )
 
-    cleaned_markdown = strip_thinking_blocks(page_markdown)
+    cleaned_markdown = strip_outer_markdown_code_fence(strip_thinking_blocks(page_markdown))
     if not cleaned_markdown:
         thinking_text = (
             message_obj.get("thinking")
@@ -2612,11 +3882,282 @@ def _post_ollama_ocr_request(
     return cleaned_markdown, done_reason, prompt_eval_count, eval_count
 
 
+def ocr_single_heading_crop_ollama(
+    crop_png_bytes: bytes,
+    model_name: str,
+    page_number: int,
+) -> str:
+    """
+    Transcribe a single isolated heading crop (`TITLERECT` or Edit Studio Heading box)
+    using Ollama so shaded or tight heading text is recovered verbatim without formatting guesses.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return ""
+    try:
+        with Image.open(io.BytesIO(crop_png_bytes)) as img:
+            orig_w, orig_h = img.size
+    except Exception:
+        orig_w, orig_h = (0, 0)
+
+    encoded_image = base64.b64encode(crop_png_bytes).decode("ascii")
+    prompt_text = (
+        "Transcribe the single handwritten heading in this cropped image as exact plain text.\n"
+        "Return ONLY the heading words on one line (no leading #, no **bold**, no commentary, no quotes)."
+    )
+    options: dict[str, object] = {
+        "num_ctx": min(4096, LOCAL_OLLAMA_NUM_CTX),
+        "num_predict": 96,
+        "repeat_penalty": LOCAL_OLLAMA_REPEAT_PENALTY,
+        "temperature": 0.0,
+    }
+    try:
+        cleaned, *_ = _post_ollama_ocr_request(
+            model_name,
+            prompt_text,
+            encoded_image,
+            options,
+            page_number,
+            page_number,
+            " [heading-crop]",
+            orig_w,
+            orig_h,
+            orig_w,
+            orig_h,
+        )
+    except Exception as exc:
+        log(f"Heading crop rescue on page {page_number} skipped after error: {exc}")
+        return ""
+
+    single_line = " ".join(line.strip() for line in cleaned.splitlines() if line.strip()).strip()
+    return single_line
+
+
+def _clean_extracted_heading_text(raw_text: str) -> str:
+    cleaned = " ".join(str(raw_text or "").splitlines()).strip()
+    cleaned = re.sub(r"^#[1-4][ \t]+", "", cleaned).strip()
+    cleaned = _ATX_LEADING_HASHES_PATTERN.sub("", cleaned).strip()
+    cleaned = _ATX_TRAILING_HASHES_PATTERN.sub("", cleaned).strip()
+    for marker in ("***", "___", "**", "__"):
+        if len(cleaned) > len(marker) * 2 and cleaned.startswith(marker) and cleaned.endswith(marker):
+            inner = cleaned[len(marker) : -len(marker)].strip()
+            if inner and marker not in inner:
+                cleaned = inner
+    return cleaned.strip("`\"' ").strip()
+
+
+def _normalize_heading_match_key(text: str) -> str:
+    stripped = re.sub(r"[^\w\s]", "", str(text or ""))
+    return " ".join(stripped.casefold().split())
+
+
+def apply_explicit_heading_to_markdown(
+    page_markdown: str,
+    heading_text: str,
+    prefix: str,
+    box_2d: list[int],
+    ink_vertical_span: tuple[float, float] | None = None,
+) -> str:
+    """
+    Ensure `heading_text` appears in `page_markdown` with the exact `prefix` (`#`..`####`)
+    and ZERO duplication: replaces an unformatted/wrongly-leveled standalone match in place,
+    splits glued lines containing `heading_text`, or inserts by ink-normalized vertical position.
+    """
+    clean_heading = _clean_extracted_heading_text(heading_text)
+    if not clean_heading:
+        return page_markdown
+
+    target_line = f"{prefix} {clean_heading}"
+    if not page_markdown.strip():
+        return target_line
+
+    lines = page_markdown.splitlines()
+    norm_target = " ".join(clean_heading.casefold().split())
+    norm_target_key = _normalize_heading_match_key(clean_heading)
+
+    def strip_line_wrappers(text_line: str) -> str:
+        candidate = text_line.strip()
+        candidate = re.sub(r"^#[1-4][ \t]+", "", candidate).strip()
+        candidate = _ATX_LEADING_HASHES_PATTERN.sub("", candidate).strip()
+        if candidate.startswith("#") and not candidate.startswith("##"):
+            candidate = candidate[1:].strip()
+        candidate = _ATX_TRAILING_HASHES_PATTERN.sub("", candidate).strip()
+        for marker in ("***", "___", "**", "__"):
+            if len(candidate) > len(marker) * 2 and candidate.startswith(marker) and candidate.endswith(marker):
+                inner = candidate[len(marker) : -len(marker)].strip()
+                if inner and marker not in inner:
+                    candidate = inner
+        return " ".join(candidate.casefold().split())
+
+    def raw_unwrapped_line(text_line: str) -> str:
+        candidate = text_line.strip()
+        candidate = re.sub(r"^#[1-4][ \t]+", "", candidate).strip()
+        candidate = _ATX_LEADING_HASHES_PATTERN.sub("", candidate).strip()
+        if candidate.startswith("#") and not candidate.startswith("##"):
+            candidate = candidate[1:].strip()
+        candidate = _ATX_TRAILING_HASHES_PATTERN.sub("", candidate).strip()
+        for marker in ("***", "___", "**", "__"):
+            if len(candidate) > len(marker) * 2 and candidate.startswith(marker) and candidate.endswith(marker):
+                inner = candidate[len(marker) : -len(marker)].strip()
+                if inner and marker not in inner:
+                    candidate = inner
+        return " ".join(candidate.split())
+
+    best_idx: int | None = None
+    best_ratio = 0.0
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line.strip():
+            continue
+        norm_line = strip_line_wrappers(line)
+        if not norm_line:
+            continue
+        if norm_line == norm_target:
+            best_idx = idx
+            best_ratio = 1.0
+            break
+        line_key = _normalize_heading_match_key(norm_line)
+        if norm_target_key and line_key == norm_target_key:
+            best_idx = idx
+            best_ratio = 0.99
+            break
+        if len(norm_line) <= max(len(norm_target) * 2.2, len(norm_target) + 8):
+            ratio = max(
+                difflib.SequenceMatcher(None, norm_target, norm_line).ratio(),
+                difflib.SequenceMatcher(None, norm_target_key, line_key).ratio()
+                if norm_target_key and line_key
+                else 0.0,
+            )
+            if ratio >= 0.78 and ratio > best_ratio:
+                best_ratio = ratio
+                best_idx = idx
+
+    if best_idx is not None:
+        existing_clean = raw_unwrapped_line(lines[best_idx])
+        chosen_text = (
+            existing_clean
+            if (len(existing_clean) >= len(clean_heading) and ("," in existing_clean or "." in existing_clean) and "," not in clean_heading)
+            else clean_heading
+        )
+        lines[best_idx] = f"{prefix} {chosen_text}"
+        return "\n".join(lines)
+
+    # Check if the heading text was glued onto another sentence on the same line
+    pattern = re.compile(re.escape(clean_heading), re.IGNORECASE)
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if _FENCE_LINE_PATTERN.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = pattern.search(line)
+        if not match:
+            continue
+        before = line[: match.start()].strip()
+        after = line[match.end() :].strip()
+        replacement: list[str] = []
+        if before:
+            replacement.append(before)
+        replacement.append(target_line)
+        if after:
+            replacement.append(after)
+        new_lines = lines[:idx] + replacement + lines[idx + 1 :]
+        return "\n".join(new_lines)
+
+    # Not present in whole-page transcription at all -> insert by ink-normalized vertical position
+    return insert_visual_embed_by_y_position(
+        page_markdown,
+        box_2d,
+        target_line,
+        ink_vertical_span=ink_vertical_span,
+    )
+
+
+def enforce_explicit_page_headings_for_ollama(
+    page_markdown: str,
+    unmasked_page_bytes: bytes,
+    explicit_headings: list[dict] | None,
+    ink_vertical_span: tuple[float, float] | None,
+    page_number: int,
+    crop_ocr_fn=None,
+) -> str:
+    """
+    Deterministically enforce every explicit heading (native Supernote Title boxes and
+    Sync Edit H1-H4 regions) by cropping & cleaning each heading box and applying its
+    exact `#`..`####` prefix to `page_markdown` without duplication.
+    """
+    if not explicit_headings:
+        return page_markdown
+
+    try:
+        from PIL import Image, ImageEnhance, ImageOps
+    except ImportError:
+        return page_markdown
+
+    try:
+        with Image.open(io.BytesIO(unmasked_page_bytes)) as raw_image:
+            gray_full = raw_image.convert("L")
+    except Exception:
+        return page_markdown
+
+    width, height = gray_full.size
+    if width <= 0 or height <= 0:
+        return page_markdown
+
+    ocr_fn = crop_ocr_fn or (
+        lambda crop_bytes, pno: ocr_single_heading_crop_ollama(crop_bytes, LOCAL_OLLAMA_MODEL, pno)
+    )
+    updated_md = page_markdown
+    for heading in explicit_headings:
+        prefix = str(heading.get("markdown_prefix") or "##")
+        box = normalize_visual_box_2d(heading.get("box_2d"))
+        if box is None:
+            continue
+        ymin, xmin, ymax, xmax = box
+        pad_x = max(6, int(round(width * 0.015)))
+        pad_y = max(6, int(round(height * 0.015)))
+        left = max(0, int(math.floor((xmin / 1000.0) * width)) - pad_x)
+        top = max(0, int(math.floor((ymin / 1000.0) * height)) - pad_y)
+        right = min(width, int(math.ceil((xmax / 1000.0) * width)) + pad_x)
+        bottom = min(height, int(math.ceil((ymax / 1000.0) * height)) + pad_y)
+        if right <= left or bottom <= top:
+            continue
+
+        crop_gray = gray_full.crop((left, top, right, bottom))
+        whiten_shaded_heading_box_in_grayscale(crop_gray, [0, 0, 1000, 1000], padding_ratio=0.0)
+        crop_gray = crop_gray.point(lambda p: 255 if p >= 238 else p)
+        crop_gray = ImageOps.autocontrast(crop_gray, cutoff=0)
+        crop_gray = crop_gray.point(lambda p: 255 if p >= 238 else p)
+        crop_gray = ImageEnhance.Contrast(crop_gray).enhance(1.22)
+        crop_gray = ImageEnhance.Sharpness(crop_gray).enhance(1.35)
+
+        buf = io.BytesIO()
+        crop_gray.convert("RGB").save(buf, format="PNG", optimize=True)
+        extracted_text = ocr_fn(buf.getvalue(), page_number)
+        if extracted_text:
+            updated_md = apply_explicit_heading_to_markdown(
+                updated_md,
+                extracted_text,
+                prefix,
+                [int(round(v)) for v in box],
+                ink_vertical_span=ink_vertical_span,
+            )
+
+    return updated_md
+
+
 def ollama_ocr_selected_pdf_pages(
     pdf_file: Path,
     page_numbers: list[int],
     edit_regions_by_page: dict[int, list[dict]] | None = None,
     blank_pages: set[int] | None = None,
+    native_headings_by_page: dict[int, list[dict]] | None = None,
+    include_visual_placeholders: bool = False,
 ) -> dict[int, str]:
     if not page_numbers:
         return {}
@@ -2672,21 +4213,50 @@ def ollama_ocr_selected_pdf_pages(
                 pixmap = render_ollama_page_pixmap(page, dpi=200)
                 pixmap.save(page_path)
 
-                raw_page_bytes = page_path.read_bytes()
+                unmasked_page_bytes = page_path.read_bytes()
                 page_regions = (edit_regions_by_page or {}).get(page_number, [])
-                if page_regions:
-                    raw_page_bytes = mask_page_image_bytes_for_ocr(raw_page_bytes, page_regions)
+                ignore_regions = [r for r in page_regions if r.get("kind") == "ignore"]
+                has_manual_images = any(r.get("kind") == "image" for r in page_regions)
+                ink_vertical_span = compute_page_ink_vertical_span(
+                    unmasked_page_bytes,
+                    exclude_regions=ignore_regions,
+                )
+                native_headings = (native_headings_by_page or {}).get(page_number)
+                explicit_headings = merge_explicit_page_headings(native_headings, page_regions)
+                pure_masked_bytes = (
+                    mask_page_image_bytes_for_ocr(
+                        unmasked_page_bytes,
+                        page_regions,
+                        draw_image_placeholders=False,
+                    )
+                    if page_regions
+                    else unmasked_page_bytes
+                )
 
                 if LOCAL_OLLAMA_SKIP_BLANK_PAGES and (
-                    page_number in known_blank_pages or is_page_blank_locally(raw_page_bytes)
+                    page_number in known_blank_pages or is_page_blank_locally(pure_masked_bytes)
                 ):
                     reason = " (no strokes on note layer)" if page_number in known_blank_pages else ""
                     log(f"Local Ollama OCR: skipped blank page {page_number} locally{reason}.")
                     page_transcriptions[page_number] = ""
                     continue
 
-                processed_page_bytes, processed_size = preprocess_local_ollama_page_image_bytes(
-                    raw_page_bytes
+                raw_page_bytes = (
+                    mask_page_image_bytes_for_ocr(
+                        unmasked_page_bytes,
+                        page_regions,
+                        draw_image_placeholders=True,
+                    )
+                    if has_manual_images
+                    else pure_masked_bytes
+                )
+
+                processed_page_bytes, processed_size, orig_size, crop_box = (
+                    preprocess_local_ollama_page_image_bytes(
+                        raw_page_bytes,
+                        heading_boxes=[h["box_2d"] for h in explicit_headings],
+                        return_crop_box=True,
+                    )
                 )
                 if LOCAL_OLLAMA_SKIP_BLANK_PAGES and is_page_blank_locally(processed_page_bytes):
                     log(f"Local Ollama OCR: skipped blank page {page_number} locally after preprocessing.")
@@ -2712,7 +4282,23 @@ def ollama_ocr_selected_pdf_pages(
                         f"splitting tall page ({img_w}x{img_h}) into {len(image_strips)} horizontal strips."
                     )
 
-                base_prompt = resolve_local_ollama_prompt(LOCAL_OLLAMA_MODEL)
+                remapped_regions: list[dict] = []
+                for r in page_regions:
+                    r_copy = dict(r)
+                    remapped_box = remap_box_2d_for_crop(r.get("box_2d"), orig_size, crop_box)
+                    if remapped_box is not None:
+                        r_copy["box_2d"] = remapped_box
+                    remapped_regions.append(r_copy)
+
+                base_prompt = resolve_local_ollama_prompt(
+                    LOCAL_OLLAMA_MODEL,
+                    include_visual_placeholders=(include_visual_placeholders and not has_manual_images),
+                )
+                if has_manual_images:
+                    base_prompt = append_manual_image_placeholder_hints_to_prompt(
+                        base_prompt,
+                        remapped_regions,
+                    )
                 effective_prompt = (
                     build_local_ollama_prompt_with_pdf_text_hint(base_prompt, embedded_pdf_text)
                     if embedded_pdf_text and len(image_strips) == 1
@@ -2778,7 +4364,15 @@ def ollama_ocr_selected_pdf_pages(
                                 f"unloading primary model and retrying with fallback '{fallback_model}'."
                             )
                             unload_local_ollama_model_via_api(LOCAL_OLLAMA_MODEL)
-                            fallback_base_prompt = resolve_local_ollama_prompt(fallback_model)
+                            fallback_base_prompt = resolve_local_ollama_prompt(
+                                fallback_model,
+                                include_visual_placeholders=(include_visual_placeholders and not has_manual_images),
+                            )
+                            if has_manual_images:
+                                fallback_base_prompt = append_manual_image_placeholder_hints_to_prompt(
+                                    fallback_base_prompt,
+                                    remapped_regions,
+                                )
                             fallback_prompt = (
                                 build_local_ollama_prompt_with_pdf_text_hint(
                                     fallback_base_prompt, embedded_pdf_text
@@ -2813,14 +4407,40 @@ def ollama_ocr_selected_pdf_pages(
                     if cleaned_markdown:
                         strip_outputs.append(cleaned_markdown)
 
-                page_transcriptions[page_number] = "\n\n".join(strip_outputs).strip()
+                combined_page_md = "\n\n".join(strip_outputs).strip()
+                combined_page_md = normalize_page_headings(
+                    combined_page_md, convert_single_hash_to_tag=True
+                )
+                if explicit_headings:
+                    combined_page_md = enforce_explicit_page_headings_for_ollama(
+                        combined_page_md,
+                        unmasked_page_bytes,
+                        explicit_headings,
+                        ink_vertical_span,
+                        page_number,
+                    )
+                page_transcriptions[page_number] = combined_page_md
     finally:
         document.close()
 
     return page_transcriptions
 
 
-def ollama_ocr_pdf_pages(pdf_file: Path) -> list[str]:
+def _callable_accepts_kwarg(func, kwarg_name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.name == kwarg_name or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in params
+    )
+
+
+def ollama_ocr_pdf_pages(
+    pdf_file: Path,
+    include_visual_placeholders: bool = False,
+) -> list[str]:
     try:
         import fitz  # PyMuPDF
     except ImportError as exc:
@@ -2838,11 +4458,16 @@ def ollama_ocr_pdf_pages(pdf_file: Path) -> list[str]:
     finally:
         document.close()
 
-    page_transcriptions = ollama_ocr_selected_pdf_pages(pdf_file, page_numbers)
+    kwargs = (
+        {"include_visual_placeholders": True}
+        if include_visual_placeholders and _callable_accepts_kwarg(ollama_ocr_selected_pdf_pages, "include_visual_placeholders")
+        else {}
+    )
+    page_transcriptions = ollama_ocr_selected_pdf_pages(pdf_file, page_numbers, **kwargs)
     return [page_transcriptions[page_number] for page_number in page_numbers]
 
 
-EXISTING_PAGE_HEADING_PATTERN = re.compile(r"^## Page (\d+)\s*$")
+EXISTING_PAGE_HEADING_PATTERN = re.compile(r"^(?:## Page (\d+)|\*\*Page (\d+)\*\*)\s*$")
 ORIGINAL_PDF_FOOTER_PATTERN = re.compile(
     r"\n*---\n+## Original PDF\n+!\[\[.*?\]\]\s*\Z",
     re.DOTALL,
@@ -2871,7 +4496,8 @@ def parse_existing_markdown_note(md_file: Path) -> tuple[str, dict[int, str]]:
     for index, line in enumerate(lines):
         match = EXISTING_PAGE_HEADING_PATTERN.match(line.strip())
         if match:
-            heading_positions.append((index, int(match.group(1))))
+            page_num = int(match.group(1) or match.group(2))
+            heading_positions.append((index, page_num))
 
     if not heading_positions:
         return "", {}
@@ -2916,11 +4542,13 @@ def format_ocr_pages(page_transcriptions: list[str], preamble: str = "") -> str:
     if clean_preamble:
         markdown_parts.append(f"{clean_preamble}\n\n")
 
+    use_bold_page_labels = any(_page_has_h1_heading(p) for p in page_transcriptions)
     for page_number, page_markdown in enumerate(page_transcriptions, start=1):
+        page_label = f"**Page {page_number}**" if use_bold_page_labels else f"## Page {page_number}"
         if page_number == 1:
-            markdown_parts.append(f"## Page {page_number}\n\n")
+            markdown_parts.append(f"{page_label}\n\n")
         else:
-            markdown_parts.append(f"\n\n---\n\n## Page {page_number}\n\n")
+            markdown_parts.append(f"\n\n---\n\n{page_label}\n\n")
         markdown_parts.append(page_markdown)
 
     return "".join(markdown_parts).strip() + "\n"
@@ -2932,7 +4560,19 @@ def local_ollama_ocr_pdf(
     obsidian_image_folder: str,
 ) -> str:
     log(f"Starting local Ollama OCR: {pdf_file}")
-    page_transcriptions = ollama_ocr_pdf_pages(pdf_file)
+    page_transcriptions = [
+        normalize_page_checkboxes(
+            normalize_page_bullets(
+                normalize_page_headings(
+                    clean_generated_visual_artifacts(
+                        strip_unplaced_visual_placeholders(strip_outer_markdown_code_fence(page_text))
+                    ),
+                    convert_single_hash_to_tag=False,
+                )
+            )
+        )
+        for page_text in ollama_ocr_pdf_pages(pdf_file)
+    ]
     log(f"Local Ollama OCR finished: {pdf_file}")
     return format_ocr_pages(page_transcriptions)
 
@@ -2997,7 +4637,7 @@ def apply_manual_edit_images_for_changed_pages(
             if page_number < 1 or page_number > len(doc) or page_number > len(page_transcriptions):
                 continue
             regions = edit_regions_by_page.get(page_number, [])
-            if not regions:
+            if not any(r.get("kind") in {"image", "ignore"} for r in regions):
                 continue
             remove_stale_page_visual_files(
                 extracted_visual_dir,
@@ -3019,10 +4659,16 @@ def apply_manual_edit_images_for_changed_pages(
             )
             if embeds:
                 total_manual_images += len(embeds)
+                ignore_regions = [r for r in regions if r.get("kind") == "ignore"]
+                ink_span = compute_page_ink_vertical_span(
+                    page_bytes,
+                    exclude_regions=ignore_regions,
+                )
                 page_transcriptions[page_number - 1] = insert_manual_images_by_vertical_position(
                     page_transcriptions[page_number - 1],
                     regions,
                     embeds,
+                    ink_vertical_span=ink_span,
                 )
     finally:
         doc.close()
@@ -3036,11 +4682,14 @@ def incremental_ollama_page_transcriptions(
     provider: str,
     fingerprint: str,
     existing_md_pages: dict[int, str] | None = None,
+    include_visual_placeholders: bool = False,
 ) -> tuple[list[str], dict]:
     base_page_hashes = render_pdf_page_hashes(pdf_file)
+    native_headings_by_page = extract_note_native_headings(note_file)
     current_page_hashes, edit_regions_by_page = effective_page_hashes_with_edit_regions(
         base_page_hashes,
         note_file,
+        native_headings_by_page=native_headings_by_page,
     )
     cache = load_page_cache(note_file) or {}
     cached_pages = cache.get("pages", [])
@@ -3119,18 +4768,22 @@ def incremental_ollama_page_transcriptions(
         )
         new_page_markdown[blank_page_number] = ""
     if ocr_target_pages:
+        ollama_kwargs: dict[str, object] = {}
         if edit_regions_by_page:
-            new_page_markdown.update(
-                ollama_ocr_selected_pdf_pages(
-                    pdf_file,
-                    ocr_target_pages,
-                    edit_regions_by_page=edit_regions_by_page,
-                )
+            ollama_kwargs["edit_regions_by_page"] = edit_regions_by_page
+        if native_headings_by_page:
+            ollama_kwargs["native_headings_by_page"] = native_headings_by_page
+        if include_visual_placeholders and _callable_accepts_kwarg(
+            ollama_ocr_selected_pdf_pages, "include_visual_placeholders"
+        ):
+            ollama_kwargs["include_visual_placeholders"] = True
+        new_page_markdown.update(
+            ollama_ocr_selected_pdf_pages(
+                pdf_file,
+                ocr_target_pages,
+                **ollama_kwargs,
             )
-        else:
-            new_page_markdown.update(
-                ollama_ocr_selected_pdf_pages(pdf_file, ocr_target_pages)
-            )
+        )
 
     page_transcriptions: list[str] = []
     updated_pages: list[dict] = []
@@ -3157,7 +4810,7 @@ def incremental_ollama_page_transcriptions(
                 raise RuntimeError(
                     f"{provider} did not return Ollama OCR text for changed page {page_number}"
                 )
-            markdown = new_page_markdown[page_number]
+            markdown = strip_outer_markdown_code_fence(new_page_markdown[page_number])
 
         page_transcriptions.append(markdown)
         updated_pages.append(
@@ -3258,7 +4911,14 @@ def local_ollama_ocr_pdf_incremental(
         )
     for index, page_text in enumerate(page_transcriptions):
         if (index + 1) in changed_set or not existing_md_pages:
-            page_transcriptions[index] = convert_hash_lines_to_tasks(page_text)
+            cleaned_page = clean_generated_visual_artifacts(
+                strip_unplaced_visual_placeholders(strip_outer_markdown_code_fence(page_text))
+            )
+            page_transcriptions[index] = normalize_page_checkboxes(
+                normalize_page_bullets(
+                    normalize_page_headings(cleaned_page, convert_single_hash_to_tag=False)
+                )
+            )
     if edit_regions_by_page:
         remove_unreferenced_extracted_visual_files(
             extracted_visual_dir,
@@ -3723,7 +5383,23 @@ def unique_anchor_line_index(lines: list[str], anchor: str | None) -> int | None
     matches = [
         index for index, line in enumerate(lines) if normalize_anchor(line) == normalized_anchor
     ]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        return None
+
+    stripped_prefix_re = re.compile(
+        r"^(?:#{1,6}[ \t]+|[-*•][ \t]+(?:\[[ xX]\][ \t]+)?|\d+[.)][ \t]+(?:\[[ xX]\][ \t]+)?)"
+    )
+    stripped_anchor = normalize_anchor(stripped_prefix_re.sub("", anchor))
+    if not stripped_anchor:
+        return None
+    stripped_matches = [
+        index
+        for index, line in enumerate(lines)
+        if normalize_anchor(stripped_prefix_re.sub("", line)) == stripped_anchor
+    ]
+    return stripped_matches[0] if len(stripped_matches) == 1 else None
 
 
 def insert_markdown_image(lines: list[str], position: int, image_embed: str) -> list[str]:
@@ -3831,6 +5507,7 @@ def apply_marker_visuals_to_pages(
     obsidian_image_folder: str,
 ) -> int:
     fallback_embeds: dict[int, list[str]] = {}
+    per_page_placeholder_index: dict[int, int] = {}
     placed_count = 0
 
     for visual in visuals:
@@ -3843,6 +5520,11 @@ def apply_marker_visuals_to_pages(
             log(f"Skipping unassigned Marker visual embed: {visual['copied_filename']}")
             continue
 
+        per_page_placeholder_index[assigned_page] = (
+            per_page_placeholder_index.get(assigned_page, 0) + 1
+        )
+        placeholder_id = str(visual.get("id") or f"VISUAL_{per_page_placeholder_index[assigned_page]}").strip()
+
         image_embed = (
             f"![[{obsidian_image_folder}/extracted_visuals/{visual['copied_filename']}]]"
         )
@@ -3850,6 +5532,17 @@ def apply_marker_visuals_to_pages(
         page_transcriptions[page_index] = remove_generated_visual_description_lines(
             page_transcriptions[page_index]
         )
+
+        replaced_text, replaced_placeholder = replace_visual_placeholder_in_markdown(
+            page_transcriptions[page_index],
+            placeholder_id,
+            image_embed,
+        )
+        if replaced_placeholder:
+            page_transcriptions[page_index] = replaced_text
+            placed_count += 1
+            continue
+
         updated_text, was_placed = place_visual_by_marker_order(
             page_transcriptions[page_index],
             visual,
@@ -3857,6 +5550,13 @@ def apply_marker_visuals_to_pages(
         )
         if was_placed:
             page_transcriptions[page_index] = updated_text
+            placed_count += 1
+        elif normalize_visual_box_2d(visual.get("box_2d")) is not None:
+            page_transcriptions[page_index] = insert_visual_embed_by_y_position(
+                page_transcriptions[page_index],
+                visual.get("box_2d"),
+                image_embed,
+            )
             placed_count += 1
         else:
             fallback_embeds.setdefault(assigned_page, []).append(image_embed)
@@ -4043,6 +5743,8 @@ def extract_qwen_fallback_visuals_for_pages(
                         visual_index = candidate_index
                         saved_visuals.append(
                             {
+                                "id": item.get("id"),
+                                "box_2d": item.get("box_2d"),
                                 "copied_filename": filename,
                                 "assigned_page": page_number,
                                 "marker_text_before": item.get("marker_text_before"),
@@ -4083,9 +5785,13 @@ def hybrid_marker_olmocr_pdf(
             "hybrid_marker_olmocr",
             ocr_settings_fingerprint("hybrid_marker_olmocr"),
             existing_md_pages=existing_md_pages,
+            include_visual_placeholders=True,
         )
     else:
-        page_transcriptions = ollama_ocr_pdf_pages(pdf_file)
+        if _callable_accepts_kwarg(ollama_ocr_pdf_pages, "include_visual_placeholders"):
+            page_transcriptions = ollama_ocr_pdf_pages(pdf_file, include_visual_placeholders=True)
+        else:
+            page_transcriptions = ollama_ocr_pdf_pages(pdf_file)
 
     changed_set = set(reconciliation["changed_pages"]) if reconciliation is not None else set(
         range(1, len(page_transcriptions) + 1)
@@ -4116,7 +5822,11 @@ def hybrid_marker_olmocr_pdf(
 
         total_visuals = 0
         placed_count = 0
-        manual_pages = [p for p in all_changed_pages if p in edit_regions_by_page]
+        manual_pages = [
+            p
+            for p in all_changed_pages
+            if any(r.get("kind") in {"image", "ignore"} for r in edit_regions_by_page.get(p, []))
+        ]
         if manual_pages:
             manual_count = apply_manual_edit_images_for_changed_pages(
                 pdf_file,
@@ -4129,7 +5839,8 @@ def hybrid_marker_olmocr_pdf(
             total_visuals += manual_count
             placed_count += manual_count
 
-        marker_pages_to_process = [p for p in all_changed_pages if p not in edit_regions_by_page]
+        manual_page_set = set(manual_pages)
+        marker_pages_to_process = [p for p in all_changed_pages if p not in manual_page_set]
         if marker_pages_to_process and LOCAL_OLLAMA_SKIP_BLANK_PAGES:
             blank_pages_for_visuals: set[int] = set(reconciliation.get("blank_note_pages") or ())
             remaining_for_blank_check = [
@@ -4222,8 +5933,15 @@ def hybrid_marker_olmocr_pdf(
 
         for page_number in all_changed_pages:
             if 1 <= page_number <= len(page_transcriptions):
-                page_transcriptions[page_number - 1] = convert_hash_lines_to_tasks(
-                    page_transcriptions[page_number - 1]
+                cleaned_page = clean_generated_visual_artifacts(
+                    strip_unplaced_visual_placeholders(
+                        strip_outer_markdown_code_fence(page_transcriptions[page_number - 1])
+                    )
+                )
+                page_transcriptions[page_number - 1] = normalize_page_checkboxes(
+                    normalize_page_bullets(
+                        normalize_page_headings(cleaned_page, convert_single_hash_to_tag=False)
+                    )
                 )
 
         log(
@@ -4290,6 +6008,19 @@ def hybrid_marker_olmocr_pdf(
                 obsidian_image_folder,
             )
 
+    page_transcriptions = [
+        normalize_page_checkboxes(
+            normalize_page_bullets(
+                normalize_page_headings(
+                    clean_generated_visual_artifacts(
+                        strip_unplaced_visual_placeholders(strip_outer_markdown_code_fence(page_text))
+                    ),
+                    convert_single_hash_to_tag=False,
+                )
+            )
+        )
+        for page_text in page_transcriptions
+    ]
     return format_ocr_pages(page_transcriptions)
 
 
@@ -4300,9 +6031,13 @@ def hybrid_marker_olmocr_pdf(
 CLOUD_VLM_OCR_PROMPT = """You are performing high-accuracy OCR on a handwritten note page.
 
 Transcribe all handwritten text faithfully into clean Markdown:
-- Preserve spelling, grammar, wording, headings, lists, and meaningful line breaks.
+- Preserve spelling, grammar, wording, lists, and meaningful line breaks.
+- Headings & Tags: Do NOT guess or invent Markdown headings. Transcribe literally: NEVER invent or add #, ##, ###, ####, #1, #2, #3, or #4 on your own — not even for page titles, boxed text, underlined titles, or short section labels like 'Tabelle'. ONLY output # characters if they are physically handwritten in ink on the page, and copy any handwritten #1, #2, #3, #4, ##, ###, ####, or #tag characters verbatim without adding or removing spaces. Transcribe unprefixed titles or prominent text as plain text or **bold**. Never wrap heading text in **bold**.
+- Bullet Lists: Always use ASCII '- ' for bullet items (never Unicode dashes like '–', '—', or '•'). Transcribe small open circles (○ / o) at the start of consecutive list items as standard Markdown bullets ('- ').
+- Checkboxes: Inspect every drawn checkbox carefully: if there is ANY mark inside or crossing the box (checkmark ✓, cross ×, X, or diagonal stroke), output - [x]. Only output - [ ] if the interior of the box is completely empty. Never output Unicode checkbox symbols (☐, ☑, ☒, ✓).
 - Convert tables into Markdown tables (do not use HTML tables).
 - Transcribe clear mathematical notation accurately. Do not invent or summarize content.
+- Output raw Markdown directly inside the JSON `markdown` field. Never wrap the entire response in triple backticks (```markdown).
 
 Visual / Sketch Extraction:
 - Identify ONLY genuine hand-drawn sketches, diagrams, charts, illustrations, or graphical tables.
@@ -4361,11 +6096,13 @@ GEMINI_OCR_RESPONSE_SCHEMA = {
 }
 
 
-def build_cloud_vlm_ocr_prompt() -> str:
+def build_cloud_vlm_ocr_prompt(native_headings: list[dict] | None = None) -> str:
     effective_custom_instruction = compose_custom_ocr_instruction()
     if effective_custom_instruction:
-        return f"{CLOUD_VLM_OCR_PROMPT}\n\nAdditional user instructions:\n{effective_custom_instruction}"
-    return CLOUD_VLM_OCR_PROMPT
+        base_prompt = f"{CLOUD_VLM_OCR_PROMPT}\n\nAdditional user instructions:\n{effective_custom_instruction}"
+    else:
+        base_prompt = CLOUD_VLM_OCR_PROMPT
+    return append_native_heading_hints_to_prompt(base_prompt, native_headings)
 
 
 def resolve_cloud_ocr_model(provider: str) -> str:
@@ -4464,7 +6201,7 @@ def parse_cloud_vlm_json_response(
                 continue
             visuals.append({"id": visual_id, "box_2d": list(box_2d)})
 
-    return markdown.strip(), visuals
+    return strip_outer_markdown_code_fence(markdown), visuals
 
 
 def normalize_visual_box_2d(box_2d: object) -> tuple[float, float, float, float] | None:
@@ -4560,9 +6297,10 @@ def apply_cloud_visuals_to_page_markdown(
     page_number: int,
     extracted_visual_dir: Path,
     obsidian_image_folder: str,
+    ink_vertical_span: tuple[float, float] | None = None,
 ) -> tuple[str, list[str]]:
     if not visuals:
-        return page_markdown, []
+        return strip_unplaced_visual_placeholders(page_markdown), []
 
     try:
         from PIL import Image
@@ -4573,7 +6311,7 @@ def apply_cloud_visuals_to_page_markdown(
 
     extracted_visual_dir.mkdir(parents=True, exist_ok=True)
     saved_filenames: list[str] = []
-    fallback_embeds: list[str] = []
+    unplaced_visuals: list[tuple[object, str]] = []
     updated_markdown = page_markdown
     visual_index = 0
 
@@ -4581,7 +6319,6 @@ def apply_cloud_visuals_to_page_markdown(
         page_image = raw_image.convert("RGB")
         for visual in visuals:
             visual_id = str(visual.get("id", "")).strip()
-            placeholder = f"[[{visual_id}]]" if visual_id else ""
             candidate_index = visual_index + 1
             filename = f"page-{page_number:03d}-visual-{candidate_index:03d}.jpeg"
             destination_path = extracted_visual_dir / filename
@@ -4592,8 +6329,12 @@ def apply_cloud_visuals_to_page_markdown(
                 destination_path,
             )
             if not saved:
-                if placeholder and placeholder in updated_markdown:
-                    updated_markdown = updated_markdown.replace(placeholder, "")
+                if visual_id:
+                    updated_markdown, _ = replace_visual_placeholder_in_markdown(
+                        updated_markdown,
+                        visual_id,
+                        "",
+                    )
                 continue
 
             visual_index = candidate_index
@@ -4603,13 +6344,41 @@ def apply_cloud_visuals_to_page_markdown(
             else:
                 image_embed = f"![[{filename}]]"
 
-            if placeholder and placeholder in updated_markdown:
-                updated_markdown = updated_markdown.replace(placeholder, image_embed)
+            replaced_md, was_placed = replace_visual_placeholder_in_markdown(
+                updated_markdown,
+                visual_id,
+                image_embed,
+            )
+            if was_placed:
+                updated_markdown = replaced_md
             else:
-                fallback_embeds.append(image_embed)
+                unplaced_visuals.append((visual.get("box_2d"), image_embed))
 
-    if fallback_embeds:
-        updated_markdown = append_extracted_visuals(updated_markdown, fallback_embeds)
+    updated_markdown = strip_unplaced_visual_placeholders(updated_markdown)
+    if unplaced_visuals:
+        clean_md = updated_markdown.strip()
+        if not clean_md:
+            updated_markdown = "\n\n".join(embed for _box, embed in unplaced_visuals)
+        else:
+            paragraphs = [p.strip() for p in re.split(r"\n{2,}", clean_md) if p.strip()]
+            if not paragraphs:
+                updated_markdown = "\n\n".join(embed for _box, embed in unplaced_visuals)
+            else:
+                buckets: dict[int, list[str]] = {}
+                for box_2d, image_embed in unplaced_visuals:
+                    slot = _select_line_weighted_slot(
+                        paragraphs,
+                        box_2d,
+                        ink_vertical_span=ink_vertical_span,
+                    )
+                    buckets.setdefault(slot, []).append(image_embed)
+                assembled: list[str] = []
+                for idx in range(len(paragraphs) + 1):
+                    if idx in buckets:
+                        assembled.extend(buckets[idx])
+                    if idx < len(paragraphs):
+                        assembled.append(paragraphs[idx])
+                updated_markdown = "\n\n".join(assembled).strip()
 
     updated_markdown = re.sub(r"\n{3,}", "\n\n", updated_markdown).strip()
     return updated_markdown, saved_filenames
@@ -4651,6 +6420,7 @@ def call_gemini_ocr_page(
     page_number: int,
     model: str,
     api_key: str,
+    prompt_override: str | None = None,
 ) -> tuple[str, list[dict]]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     encoded_image = base64.b64encode(page_image_bytes).decode("ascii")
@@ -4663,12 +6433,13 @@ def call_gemini_ocr_page(
     if thinking_config is not None:
         generation_config["thinkingConfig"] = thinking_config
 
+    prompt_text = prompt_override if prompt_override is not None else build_cloud_vlm_ocr_prompt()
     payload = {
         "contents": [
             {
                 "role": "user",
                 "parts": [
-                    {"text": build_cloud_vlm_ocr_prompt()},
+                    {"text": prompt_text},
                     {
                         "inline_data": {
                             "mime_type": "image/png",
@@ -4732,10 +6503,12 @@ def call_claude_ocr_page(
     page_number: int,
     model: str,
     api_key: str,
+    prompt_override: str | None = None,
 ) -> tuple[str, list[dict]]:
     url = "https://api.anthropic.com/v1/messages"
     encoded_image = base64.b64encode(page_image_bytes).decode("ascii")
     effort = resolve_ocr_reasoning_effort()
+    prompt_text = prompt_override if prompt_override is not None else build_cloud_vlm_ocr_prompt()
     payload: dict[str, object] = {
         "model": model,
         "max_tokens": 4096,
@@ -4765,7 +6538,7 @@ def call_claude_ocr_page(
                     },
                     {
                         "type": "text",
-                        "text": build_cloud_vlm_ocr_prompt(),
+                        "text": prompt_text,
                     },
                 ],
             }
@@ -4842,9 +6615,11 @@ def call_openai_ocr_page(
     page_number: int,
     model: str,
     api_key: str,
+    prompt_override: str | None = None,
 ) -> tuple[str, list[dict]]:
     url = "https://api.openai.com/v1/chat/completions"
     encoded_image = base64.b64encode(page_image_bytes).decode("ascii")
+    prompt_text = prompt_override if prompt_override is not None else build_cloud_vlm_ocr_prompt()
     payload: dict[str, object] = {
         "model": model,
         "temperature": 0.0,
@@ -4860,7 +6635,7 @@ def call_openai_ocr_page(
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": build_cloud_vlm_ocr_prompt()},
+                    {"type": "text", "text": prompt_text},
                     {
                         "type": "image_url",
                         "image_url": {
@@ -5098,14 +6873,16 @@ def call_cloud_vlm_ocr_page(
     page_number: int,
     model: str,
     api_key: str,
+    prompt_override: str | None = None,
 ) -> tuple[str, list[dict]]:
     selected = provider.strip().lower()
+    kwargs = {"prompt_override": prompt_override} if prompt_override is not None else {}
     if selected == "gemini":
-        return call_gemini_ocr_page(page_image_bytes, page_number, model, api_key)
+        return call_gemini_ocr_page(page_image_bytes, page_number, model, api_key, **kwargs)
     if selected == "claude":
-        return call_claude_ocr_page(page_image_bytes, page_number, model, api_key)
+        return call_claude_ocr_page(page_image_bytes, page_number, model, api_key, **kwargs)
     if selected == "openai":
-        return call_openai_ocr_page(page_image_bytes, page_number, model, api_key)
+        return call_openai_ocr_page(page_image_bytes, page_number, model, api_key, **kwargs)
     raise RuntimeError(f"Unsupported cloud OCR provider '{provider}'.")
 
 
@@ -5118,6 +6895,7 @@ def cloud_vlm_ocr_selected_pdf_pages(
     existing_page_transcriptions: list[str] | None = None,
     edit_regions_by_page: dict[int, list[dict]] | None = None,
     blank_pages: set[int] | None = None,
+    native_headings_by_page: dict[int, list[dict]] | None = None,
 ) -> tuple[dict[int, str], dict[int, list[str]]]:
     if not page_numbers:
         return {}, {}
@@ -5178,9 +6956,12 @@ def cloud_vlm_ocr_selected_pdf_pages(
             )
             page_image_bytes = pixmap.tobytes("png")
             page_regions = (edit_regions_by_page or {}).get(page_number, [])
+            has_manual_visual_or_ignore = any(
+                r.get("kind") in {"image", "ignore"} for r in page_regions
+            )
             ocr_input_bytes = (
                 mask_page_image_bytes_for_ocr(page_image_bytes, page_regions)
-                if page_regions
+                if has_manual_visual_or_ignore
                 else page_image_bytes
             )
 
@@ -5197,7 +6978,7 @@ def cloud_vlm_ocr_selected_pdf_pages(
                     page_number,
                     existing_page_transcriptions or [],
                 )
-                if page_regions:
+                if has_manual_visual_or_ignore:
                     manual_embeds, manual_assets = extract_manual_image_regions_for_page(
                         page_image_bytes,
                         page_regions,
@@ -5212,22 +6993,48 @@ def cloud_vlm_ocr_selected_pdf_pages(
                     page_assets[page_number] = []
                 continue
 
-            upload_image_bytes = prepare_cloud_upload_image_bytes(ocr_input_bytes)
+            has_manual_images = any(r.get("kind") == "image" for r in page_regions)
+            ignore_regions = [r for r in page_regions if r.get("kind") == "ignore"]
+            ocr_for_upload = (
+                mask_page_image_bytes_for_ocr(
+                    page_image_bytes,
+                    page_regions,
+                    draw_image_placeholders=True,
+                )
+                if has_manual_images
+                else ocr_input_bytes
+            )
+            upload_image_bytes = prepare_cloud_upload_image_bytes(ocr_for_upload)
+            ink_vertical_span = compute_page_ink_vertical_span(
+                page_image_bytes,
+                exclude_regions=ignore_regions,
+            )
+            page_headings = (native_headings_by_page or {}).get(page_number)
+            explicit_headings = merge_explicit_page_headings(page_headings, page_regions)
+            call_kwargs: dict[str, object] = {}
+            if explicit_headings or has_manual_images:
+                custom_prompt = build_cloud_vlm_ocr_prompt(native_headings=explicit_headings)
+                if has_manual_images:
+                    custom_prompt = append_manual_image_placeholder_hints_to_prompt(
+                        custom_prompt,
+                        page_regions,
+                    )
+                call_kwargs["prompt_override"] = custom_prompt
             raw_markdown, visuals = call_cloud_vlm_ocr_page(
                 selected_provider,
                 upload_image_bytes,
                 page_number,
                 model,
                 api_key,
+                **call_kwargs,
             )
+            raw_markdown = normalize_page_headings(raw_markdown, convert_single_hash_to_tag=True)
             remove_stale_page_visual_files(
                 extracted_visual_dir,
                 page_number,
                 existing_page_transcriptions or [],
             )
-            if page_regions:
-                # Strip any leftover placeholder tokens if the model emitted any on a manually edited page
-                cleaned_md = re.sub(r"\[\[VISUAL_\d+\]\]", "", raw_markdown).strip()
+            if has_manual_images:
                 manual_embeds, saved_assets = extract_manual_image_regions_for_page(
                     page_image_bytes,
                     page_regions,
@@ -5236,11 +7043,16 @@ def cloud_vlm_ocr_selected_pdf_pages(
                     obsidian_image_folder,
                 )
                 page_markdown = (
-                    insert_manual_images_by_vertical_position(cleaned_md, page_regions, manual_embeds)
+                    insert_manual_images_by_vertical_position(
+                        raw_markdown,
+                        page_regions,
+                        manual_embeds,
+                        ink_vertical_span=ink_vertical_span,
+                    )
                     if manual_embeds
-                    else cleaned_md
+                    else strip_unplaced_visual_placeholders(raw_markdown)
                 )
-            else:
+            elif not has_manual_visual_or_ignore:
                 page_markdown, saved_assets = apply_cloud_visuals_to_page_markdown(
                     raw_markdown,
                     page_image_bytes,
@@ -5248,7 +7060,11 @@ def cloud_vlm_ocr_selected_pdf_pages(
                     page_number,
                     extracted_visual_dir,
                     obsidian_image_folder,
+                    ink_vertical_span=ink_vertical_span,
                 )
+            else:
+                page_markdown = strip_unplaced_visual_placeholders(raw_markdown)
+                saved_assets = []
             page_transcriptions[page_number] = page_markdown
             page_assets[page_number] = saved_assets
     finally:
@@ -5272,9 +7088,11 @@ def cloud_vlm_ocr_pdf(
 
     if note_file is not None:
         base_page_hashes = render_pdf_page_hashes(pdf_file)
+        native_headings_by_page = extract_note_native_headings(note_file)
         current_page_hashes, edit_regions_by_page = effective_page_hashes_with_edit_regions(
             base_page_hashes,
             note_file,
+            native_headings_by_page=native_headings_by_page,
         )
         cache = load_page_cache(note_file) or {}
         cached_pages = cache.get("pages", [])
@@ -5315,6 +7133,8 @@ def cloud_vlm_ocr_pdf(
                 cloud_kwargs["edit_regions_by_page"] = edit_regions_by_page
             if blank_note_pages:
                 cloud_kwargs["blank_pages"] = blank_note_pages
+            if native_headings_by_page:
+                cloud_kwargs["native_headings_by_page"] = native_headings_by_page
             new_page_markdown, new_page_assets = cloud_vlm_ocr_selected_pdf_pages(
                 pdf_file,
                 pages_to_ocr,
@@ -5357,8 +7177,15 @@ def cloud_vlm_ocr_pdf(
                     raise RuntimeError(
                         f"{selected_provider} did not return OCR text for changed page {page_number}"
                     )
-                markdown = convert_html_tables(new_page_markdown[page_number], forgiving=True)[0]
-                markdown = convert_hash_lines_to_tasks(markdown)
+                markdown = strip_outer_markdown_code_fence(new_page_markdown[page_number])
+                markdown = convert_html_tables(markdown, forgiving=True)[0]
+                markdown = strip_unplaced_visual_placeholders(markdown)
+                markdown = clean_generated_visual_artifacts(markdown)
+                markdown = normalize_page_checkboxes(
+                    normalize_page_bullets(
+                        normalize_page_headings(markdown, convert_single_hash_to_tag=False)
+                    )
+                )
                 assets = new_page_assets.get(page_number, [])
 
             page_transcriptions.append(markdown)
@@ -5434,7 +7261,10 @@ def cloud_vlm_ocr_pdf(
         obsidian_image_folder,
     )
     page_transcriptions = [
-        convert_html_tables(page_markdown_map[page_number], forgiving=True)[0]
+        convert_html_tables(
+            strip_outer_markdown_code_fence(page_markdown_map[page_number]),
+            forgiving=True,
+        )[0]
         for page_number in page_numbers
     ]
     remove_unreferenced_extracted_visual_files(
@@ -5442,6 +7272,17 @@ def cloud_vlm_ocr_pdf(
         page_transcriptions,
     )
     log(f"{selected_provider} cloud OCR finished: {pdf_file}")
+    page_transcriptions = [
+        normalize_page_checkboxes(
+            normalize_page_bullets(
+                normalize_page_headings(
+                    clean_generated_visual_artifacts(strip_unplaced_visual_placeholders(page_text)),
+                    convert_single_hash_to_tag=False,
+                )
+            )
+        )
+        for page_text in page_transcriptions
+    ]
     return format_ocr_pages(page_transcriptions)
 
 
@@ -5503,6 +7344,11 @@ def build_no_ocr_markdown(
             if ACTIVE_ATTACHMENT_FOLDER
             else pdf_file.name
         )
+    embed_target = (
+        attachment_path
+        if _relative_source_subfolder(note_file) is not None
+        else pdf_file.name
+    )
     return (
         "---\n"
         f'title: "{name}"\n'
@@ -5511,7 +7357,7 @@ def build_no_ocr_markdown(
         "ocr: false\n"
         "---\n\n"
         f"OCR by: {format_ocr_provider_header_label('none')}\n\n"
-        f"![[{pdf_file.name}]]\n"
+        f"![[{embed_target}]]\n"
     )
 
 
@@ -5541,37 +7387,19 @@ def ocr_pdf(pdf_file: Path, image_dir: Path, obsidian_image_folder: str) -> str:
 
 
 # ------------------------------------------------------------
-# TASK CONVERSION
+# VISUAL ARTIFACT LINE CLEANUP
 # ------------------------------------------------------------
 
-def convert_hash_lines_to_tasks(ocr_text: str) -> str:
-    """
-    Convert handwritten task marker lines directly inside the OCR text.
 
-    Example:
-    #call my mum
-    # be proud
-
-    becomes:
-    - [ ] #task call my mum
-    - [ ] #task be proud
+def clean_generated_visual_artifacts(ocr_text: str) -> str:
     """
-    converted_lines = []
+    Strip boilerplate visual-fallback heading/description lines emitted during
+    OCR post-processing without altering `#` headings or hashtags.
+    """
+    cleaned_lines = []
 
     for line in ocr_text.splitlines():
         clean = line.strip()
-
-        if not clean:
-            converted_lines.append(line)
-            continue
-
-        if clean.startswith("## Page"):
-            converted_lines.append(line)
-            continue
-
-        if OBSIDIAN_IMAGE_EMBED_PATTERN.fullmatch(clean):
-            converted_lines.append(line)
-            continue
 
         if GENERATED_VISUAL_HEADING_PATTERN.match(clean):
             continue
@@ -5579,27 +7407,12 @@ def convert_hash_lines_to_tasks(ocr_text: str) -> str:
         if GENERATED_VISUAL_DESCRIPTION_PATTERN.match(clean):
             continue
 
-        if re.match(r"^#{2,6}\s+", clean):
-            converted_lines.append(line)
-            continue
+        cleaned_lines.append(line)
 
-        if clean == "---":
-            converted_lines.append(line)
-            continue
-
-        if TASK_MARKER and clean.startswith(TASK_MARKER) and should_run_hash_task_conversion():
-            task_text = clean[len(TASK_MARKER):].strip()
-
-            if task_text:
-                converted_lines.append(f"- [ ] {TASK_TAG} {task_text}")
-            else:
-                converted_lines.append(line)
-
-            continue
-
-        converted_lines.append(line)
-
-    return "\n".join(converted_lines)
+    result = "\n".join(cleaned_lines)
+    if ocr_text.endswith("\n") and not result.endswith("\n"):
+        result += "\n"
+    return result
 
 
 # ------------------------------------------------------------
@@ -5713,7 +7526,7 @@ def process_note(note_file: Path) -> None:
                         staged_attachment_dir,
                         obsidian_image_folder,
                     )
-                    ocr_markdown = convert_hash_lines_to_tasks(ocr_markdown)
+                    ocr_markdown = clean_generated_visual_artifacts(ocr_markdown)
 
                 progress_event("writing_markdown", note=str(note_file), note_name=name)
 
@@ -5759,25 +7572,81 @@ def pdf_has_native_annotations(pdf_path: Path) -> bool:
         doc.close()
 
 
-def discover_syncable_files_in_source(source_dir: Path) -> list[Path]:
+def compute_excluded_child_source_dirs(
+    active_source_dir: Path,
+    all_notebooks: list[dict] | None = None,
+) -> list[Path]:
+    """
+    Return resolved child `source_dir` paths from other configured notebooks that
+    lie strictly inside `active_source_dir`, so parent notebooks automatically
+    exclude subfolders that already have their own dedicated mapping.
+    """
+    if not str(active_source_dir or "").strip():
+        return []
+    try:
+        active_resolved = active_source_dir.expanduser().resolve()
+    except OSError:
+        return []
+
+    notebooks_pool = NOTEBOOKS if all_notebooks is None else all_notebooks
+    excluded: list[Path] = []
+    seen: set[Path] = set()
+    for notebook in notebooks_pool:
+        raw_src = str(notebook.get("source_dir", "")).strip()
+        if not raw_src:
+            continue
+        try:
+            candidate = expand_path(raw_src).resolve()
+        except OSError:
+            continue
+        if candidate != active_resolved and is_path_inside(candidate, active_resolved):
+            if candidate not in seen:
+                seen.add(candidate)
+                excluded.append(candidate)
+
+    return sorted(excluded)
+
+
+def _is_in_excluded_dirs(path: Path, excluded_dirs: list[Path] | None) -> bool:
+    if not excluded_dirs:
+        return False
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        resolved = path.expanduser()
+    return any(is_path_inside(resolved, excl) for excl in excluded_dirs)
+
+
+def discover_syncable_files_in_source(
+    source_dir: Path,
+    excluded_dirs: list[Path] | None = None,
+) -> list[Path]:
     """
     Discover all syncable files in `source_dir`:
     - `*.note` files
     - `*.pdf` files (including those paired with `<name>.pdf.mark` / `<name>.mark`)
     - standalone `*.mark` files when the companion `.pdf` has not been downloaded locally yet
+    Excludes any files inside `excluded_dirs` (more specific child notebook mappings).
     """
     discovered: dict[str, Path] = {}
     for note_file in sorted(source_dir.rglob("*.note")):
+        if _is_in_excluded_dirs(note_file, excluded_dirs):
+            continue
         discovered[str(note_file)] = note_file
 
     for mark_file in sorted(source_dir.rglob("*.mark")):
+        if _is_in_excluded_dirs(mark_file, excluded_dirs):
+            continue
         pdf_path, _ = resolve_annotated_pdf_pair(mark_file)
         if pdf_path.is_file():
-            discovered[str(pdf_path)] = pdf_path
+            if not _is_in_excluded_dirs(pdf_path, excluded_dirs):
+                discovered[str(pdf_path)] = pdf_path
         else:
             discovered[str(mark_file)] = mark_file
 
     for pdf_file in sorted(source_dir.rglob("*.pdf")):
+        if _is_in_excluded_dirs(pdf_file, excluded_dirs):
+            continue
         key = str(pdf_file)
         if key not in discovered:
             discovered[key] = pdf_file
@@ -5809,6 +7678,7 @@ def _select_single_note_file_in_source(
     source_dir: Path,
     all_notes: list[Path],
     raw_filter: str,
+    excluded_dirs: list[Path] | None = None,
 ) -> list[Path]:
     raw_target = raw_filter.strip()
     if not raw_target:
@@ -5837,7 +7707,11 @@ def _select_single_note_file_in_source(
     notes_pool = list(all_notes)
     # If the user explicitly passed a .pdf path inside source_dir via --file, allow it even without .mark
     if resolved_target is not None and resolved_target.is_file() and resolved_target.suffix.lower() == ".pdf":
-        if is_path_inside(resolved_target, source_dir) and resolved_target not in notes_pool:
+        if (
+            is_path_inside(resolved_target, source_dir)
+            and not _is_in_excluded_dirs(resolved_target, excluded_dirs)
+            and resolved_target not in notes_pool
+        ):
             notes_pool = sorted([*notes_pool, resolved_target])
 
     exact_matches: list[Path] = []
@@ -5873,8 +7747,9 @@ def _select_single_note_file_in_source(
 def select_note_files_in_source(
     source_dir: Path,
     note_file_filter: str | list[str] | tuple[str, ...] | None = None,
+    excluded_dirs: list[Path] | None = None,
 ) -> list[Path]:
-    all_notes = discover_syncable_files_in_source(source_dir)
+    all_notes = discover_syncable_files_in_source(source_dir, excluded_dirs=excluded_dirs)
     filters = _normalize_note_file_filters(note_file_filter)
     if not filters:
         return all_notes
@@ -5882,7 +7757,12 @@ def select_note_files_in_source(
     selected: list[Path] = []
     seen: set[Path] = set()
     for flt in filters:
-        for matched in _select_single_note_file_in_source(source_dir, all_notes, flt):
+        for matched in _select_single_note_file_in_source(
+            source_dir,
+            all_notes,
+            flt,
+            excluded_dirs=excluded_dirs,
+        ):
             if matched not in seen:
                 seen.add(matched)
                 selected.append(matched)
@@ -5892,6 +7772,7 @@ def select_note_files_in_source(
 def scan_active_notebook_once(
     note_file_filter: str | list[str] | tuple[str, ...] | None = None,
     batch_progress: dict | None = None,
+    skip_stability_wait: bool = False,
 ) -> int:
     """
     Scan the Supernote source folder once (optionally restricted to selected files).
@@ -5906,7 +7787,12 @@ def scan_active_notebook_once(
 
     state = load_state()
     filters = _normalize_note_file_filters(note_file_filter)
-    note_files = select_note_files_in_source(SOURCE_DIR, filters if filters else None)
+    excluded_dirs = compute_excluded_child_source_dirs(SOURCE_DIR, NOTEBOOKS)
+    note_files = select_note_files_in_source(
+        SOURCE_DIR,
+        filters if filters else None,
+        excluded_dirs=excluded_dirs,
+    )
     explicit_file_selection = bool(filters)
 
     for note_file in note_files:
@@ -5919,7 +7805,7 @@ def scan_active_notebook_once(
 
         log(f"Found new or changed note: {note_file}")
 
-        if not is_file_stable(note_file, FILE_STABILITY_WAIT_SECONDS):
+        if not skip_stability_wait and not is_file_stable(note_file, FILE_STABILITY_WAIT_SECONDS):
             log(f"Skipped unstable file, will try next run: {note_file}")
             continue
 
@@ -5982,6 +7868,7 @@ def select_notebooks(folder_name: str | None = None) -> list[dict]:
 def scan_once(
     folder_name: str | None = None,
     note_file_filter: str | list[str] | tuple[str, ...] | None = None,
+    skip_stability_wait: bool = False,
 ) -> None:
     """
     Scan all configured Supernote notebooks (or a single selected folder / selected files) once.
@@ -6006,10 +7893,15 @@ def scan_once(
                 use_notebook(notebook)
                 if not SOURCE_DIR.exists():
                     continue
+                excluded_dirs = compute_excluded_child_source_dirs(SOURCE_DIR, NOTEBOOKS)
                 notebook_filters: list[str] = []
                 notebook_matched_paths: set[Path] = set()
                 for flt in filters:
-                    hits = select_note_files_in_source(SOURCE_DIR, flt)
+                    hits = select_note_files_in_source(
+                        SOURCE_DIR,
+                        flt,
+                        excluded_dirs=excluded_dirs,
+                    )
                     if hits:
                         matched_filters.add(flt)
                         notebook_filters.append(flt)
@@ -6034,10 +7926,15 @@ def scan_once(
                     notebook_index=index,
                     notebook_count=len(matched_notebooks),
                 )
-                matched = scan_active_notebook_once(
-                    note_file_filter=notebook_filters,
-                    batch_progress=batch_progress,
-                )
+                scan_kwargs: dict[str, object] = {
+                    "note_file_filter": notebook_filters,
+                    "batch_progress": batch_progress,
+                }
+                if skip_stability_wait and _callable_accepts_kwarg(
+                    scan_active_notebook_once, "skip_stability_wait"
+                ):
+                    scan_kwargs["skip_stability_wait"] = True
+                matched = scan_active_notebook_once(**scan_kwargs)
                 if isinstance(matched, int):
                     total_matched_files += matched
         else:
@@ -6051,7 +7948,12 @@ def scan_once(
                     notebook_index=index,
                     notebook_count=len(selected_notebooks),
                 )
-                matched = scan_active_notebook_once()
+                if skip_stability_wait and _callable_accepts_kwarg(
+                    scan_active_notebook_once, "skip_stability_wait"
+                ):
+                    matched = scan_active_notebook_once(skip_stability_wait=True)
+                else:
+                    matched = scan_active_notebook_once()
                 if isinstance(matched, int):
                     total_matched_files += matched
     finally:
@@ -7044,6 +8946,7 @@ def _sync_output_snapshot(notebooks: list[dict] | None = None) -> dict:
 def sync_now_with_summary(
     folder_name: str | None = None,
     note_file_filter: str | list[str] | tuple[str, ...] | None = None,
+    skip_stability_wait: bool = False,
 ) -> None:
     """
     Run a one-time sync and print a user-friendly summary for the GUI window.
@@ -7080,7 +8983,11 @@ def sync_now_with_summary(
     selected_notebooks = select_notebooks(folder_name)
     before = _sync_output_snapshot(selected_notebooks)
 
-    scan_once(folder_name=folder_name, note_file_filter=note_file_filter)
+    scan_once(
+        folder_name=folder_name,
+        note_file_filter=note_file_filter,
+        skip_stability_wait=skip_stability_wait,
+    )
 
     after = _sync_output_snapshot(selected_notebooks)
 
@@ -7140,6 +9047,12 @@ def main() -> None:
         "--prepare-edit-preview",
         action="store_true",
         help="Prepare rendered page PNGs and saved Sync Edit Mode regions for --file.",
+    )
+
+    parser.add_argument(
+        "--no-stability-wait",
+        action="store_true",
+        help="Skip the file-stability wait for local files already on disk (used by Sync Edit Mode Save & Sync).",
     )
 
     parser.add_argument(
@@ -7218,7 +9131,11 @@ def main() -> None:
         payload = prepare_edit_preview_payload(selected_files[0], folder_name=args.folder)
         print(f"SUPSIDIAN_EDIT_PREVIEW:{json.dumps(payload)}", flush=True)
     elif args.once or args.folder or args.file:
-        sync_now_with_summary(folder_name=args.folder, note_file_filter=args.file)
+        sync_now_with_summary(
+            folder_name=args.folder,
+            note_file_filter=args.file,
+            skip_stability_wait=bool(args.no_stability_wait),
+        )
     elif args.status:
         show_status()
     elif args.open_settings:
